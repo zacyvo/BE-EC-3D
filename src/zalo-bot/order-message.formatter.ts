@@ -1,4 +1,5 @@
 import { ZALO_MESSAGE_MAX_LENGTH } from './zalo-bot.constants';
+import { ADJUSTMENT_CONFIRM_CHANNEL_LABELS, AdjustmentConfirmChannel } from '../orders/schemas/order.schema';
 
 /** Subset of the saved Order this formatter reads — a plain `order.toObject()` fits. Every
  * field is optional on purpose: missing data renders as "(không có)", never throws. */
@@ -60,6 +61,8 @@ export interface OrderMessageInput {
     status?: string;
     reason?: string;
     respondedAt?: Date | string;
+    /** A staff member accepted for the customer ("Xác nhận thay khách"). */
+    onBehalf?: { staffName?: string; staffId?: string; channel?: string; note?: string };
     rejectReason?: string;
     paidAmountAtProposal?: number;
     balance?: number;
@@ -411,7 +414,8 @@ export function formatPaymentReportedMessage(order: OrderMessageInput, options: 
 
 /**
  * Plain-text ORDER_ADJUSTMENT_RESPONDED message: the customer accepted (with how the difference is
- * settled) or rejected the shop's adjustment. Read from the order at send time.
+ * settled) — themselves or through a staff member ("Xác nhận thay khách") — or rejected the shop's
+ * adjustment. Read from the order at send time.
  */
 export function formatAdjustmentRespondedMessage(order: OrderMessageInput, options: OrderMessageOptions = {}): string {
   const maxLength = options.maxLength ?? ZALO_MESSAGE_MAX_LENGTH;
@@ -421,12 +425,24 @@ export function formatAdjustmentRespondedMessage(order: OrderMessageInput, optio
   const name = order.shippingInfo?.recipientName?.trim() || 'Khách hàng';
   const adminLink = buildAdminOrderUrl(options.adminUrl, orderId);
   const accepted = adj.status === 'ACCEPTED';
+  const onBehalf = accepted ? adj.onBehalf : undefined;
 
   const lines: string[] = [
-    accepted ? '✅ LUXE GLOW — KHÁCH ĐỒNG Ý ĐIỀU CHỈNH ĐƠN' : '❌ LUXE GLOW — KHÁCH TỪ CHỐI ĐIỀU CHỈNH ĐƠN',
+    onBehalf
+      ? '✅ LUXE GLOW — ĐÃ XÁC NHẬN THAY KHÁCH ĐIỀU CHỈNH ĐƠN'
+      : accepted
+        ? '✅ LUXE GLOW — KHÁCH ĐỒNG Ý ĐIỀU CHỈNH ĐƠN'
+        : '❌ LUXE GLOW — KHÁCH TỪ CHỐI ĐIỀU CHỈNH ĐƠN',
     '',
   ];
-  lines.push(`${truncate(name, 80)} đã ${accepted ? 'đồng ý' : 'từ chối'} điều chỉnh lần ${adj.number ?? '?'} của đơn ${code}`);
+  if (onBehalf) {
+    const channel = ADJUSTMENT_CONFIRM_CHANNEL_LABELS[onBehalf.channel as AdjustmentConfirmChannel] ?? 'kênh khác';
+    lines.push(`${truncate(name, 80)} đồng ý điều chỉnh lần ${adj.number ?? '?'} của đơn ${code} qua ${channel}`);
+    lines.push(`Người xác nhận: ${truncate(onBehalf.staffName || onBehalf.staffId || MISSING, 80)}`);
+    if (onBehalf.note) lines.push(`Ghi chú: ${truncate(onBehalf.note, MAX_NOTE_LENGTH)}`);
+  } else {
+    lines.push(`${truncate(name, 80)} đã ${accepted ? 'đồng ý' : 'từ chối'} điều chỉnh lần ${adj.number ?? '?'} của đơn ${code}`);
+  }
   const at = formatDateTime(adj.respondedAt);
   if (at) lines.push(`Thời gian: ${at}`);
   lines.push(`Tổng tiền: ${formatVnd(adj.before?.total)} → ${formatVnd(adj.after?.total)}`);

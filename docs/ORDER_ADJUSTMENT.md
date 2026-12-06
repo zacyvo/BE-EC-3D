@@ -9,6 +9,8 @@ Khách đặt sai/thiếu (nhầm màu, thiếu sản phẩm, sai địa chỉ�
 Super Admin "Điều chỉnh đơn hàng"  ──►  adjustment.status = PROPOSED   (đơn CHƯA đổi; email báo khách)
                                          │
               khách "Đồng ý" ◄───────────┼──────────► khách "Từ chối"  → REJECTED (đơn giữ nguyên, Zalo báo chủ shop)
+   hoặc Admin "Xác nhận thay khách"      │
+   (khách đồng ý qua ĐT/Zalo…)           │
                     │                    └──────────► Super Admin "Thu hồi" / hủy đơn → WITHDRAWN
                     ▼
   ACCEPTED: áp dụng bản mới vào đơn (1 lệnh update có điều kiện) + Zalo báo chủ shop
@@ -33,11 +35,29 @@ Super Admin "Điều chỉnh đơn hàng"  ──►  adjustment.status = PROPOS
 - Đơn có yêu cầu HĐĐT (PENDING/APPROVED): `einvoiceRequest.vatAmount` tính lại theo đơn mới khi khách đồng ý.
 - Không có gì tự chuyển tiền — admin chỉ ghi nhận việc đã chuyển/đã nhận. `paidAmount` luôn = số tiền shop đang giữ.
 
+## Xác nhận thay khách
+
+Khách đồng ý qua điện thoại / Zalo / Facebook / trực tiếp nhưng không vào web bấm "Đồng ý" → Super Admin hoặc Admin bấm
+**"Xác nhận thay khách"** trên đơn đang "Chờ khách xác nhận điều chỉnh".
+
+- Bắt buộc: **kênh khách đồng ý** (`PHONE | ZALO | FACEBOOK | IN_PERSON | OTHER`), tích ô "Tôi xác nhận khách hàng đã đồng ý",
+  và đúng thông tin khách lẽ ra phải nhập: **TK nhận hoàn tiền** (giảm) hoặc **hình thức trả thêm COD/Chuyển khoản** (tăng).
+  Ghi chú/bằng chứng không bắt buộc (khuyến khích, VD "Khách nhắn Zalo 10:15 06/12").
+- Áp dụng y hệt khách tự đồng ý (cùng điều kiện chống xung đột: đề xuất còn PROPOSED, đơn còn điều chỉnh được, `total` và
+  `paidAmount` chưa đổi). Chuyển khoản phần thêm vẫn có mã `LG…T<n>`, khách quét QR trong trang đơn hàng.
+- Không xác nhận thay được đề xuất khách **đã từ chối**, đã thu hồi, hoặc đơn đã hủy.
+- Lưu `adjustment.onBehalf = { staffId, staffName, channel, note }`; OrderVersion "Xác nhận thay khách… (khách đồng ý qua Zalo)";
+  audit `STAFF_ACCEPT_ORDER_ADJUSTMENT_ON_BEHALF`.
+- Zalo Bot chủ shop: cùng sự kiện `ORDER_ADJUSTMENT_RESPONDED#adj<n>`, tiêu đề "ĐÃ XÁC NHẬN THAY KHÁCH" + người xác nhận + kênh.
+- Khách: email "Đơn hàng … đã được cập nhật theo xác nhận của bạn" (bỏ qua khách vãng lai / chưa cấu hình mail); trang đơn
+  hiển thị "Đã xác nhận qua shop" + kênh, kèm lời nhắc liên hệ shop nếu chưa đúng.
+
 ## Phân quyền
 
 | Thao tác | Vai trò |
 |---|---|
 | Đề xuất điều chỉnh, thu hồi đề xuất | SUPER_ADMIN |
+| Xác nhận thay khách | SUPER_ADMIN, ADMIN |
 | Ghi nhận đã hoàn / đã nhận tiền thêm | SUPER_ADMIN, ADMIN |
 
 ## API
@@ -46,6 +66,7 @@ Super Admin "Điều chỉnh đơn hàng"  ──►  adjustment.status = PROPOS
 |---|---|---|
 | POST | `/admin/orders/:id/adjustment` | Super Admin — body `ProposeOrderAdjustmentDto` |
 | PATCH | `/admin/orders/:id/adjustment/withdraw` | Super Admin |
+| POST | `/admin/orders/:id/adjustment/accept-on-behalf` | Super Admin / Admin — `{ number, channel, note?, refundAccount?, extraPaymentMethod? }` |
 | PATCH | `/admin/orders/:id/adjustment/settlement/complete` | Super Admin / Admin — `{ transferRef?, note? }` |
 | POST | `/orders/:id/adjustment/accept` | Khách — `{ number, refundAccount?, extraPaymentMethod? }` |
 | POST | `/orders/:id/adjustment/reject` | Khách — `{ number, reason? }` |

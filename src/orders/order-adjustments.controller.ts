@@ -6,6 +6,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { OrderAdjustmentService } from './order-adjustment.service';
 import {
   AcceptOrderAdjustmentDto,
+  AcceptOrderAdjustmentOnBehalfDto,
   CompleteAdjustmentSettlementDto,
   ProposeOrderAdjustmentDto,
   RejectOrderAdjustmentDto,
@@ -43,8 +44,8 @@ export class OrderAdjustmentsController {
   }
 }
 
-/** Admin side: only a Super Admin edits an order; recording the settlement follows the payment
- * confirmation roles (Super Admin / Admin). */
+/** Admin side: only a Super Admin edits an order; accepting for the customer and recording the
+ * settlement follow the payment confirmation roles (Super Admin / Admin). */
 @Controller('admin/orders')
 @UseGuards(JwtStaffGuard, RolesGuard)
 export class AdminOrderAdjustmentsController {
@@ -64,6 +65,17 @@ export class AdminOrderAdjustmentsController {
   @Roles(StaffRole.SUPER_ADMIN)
   withdraw(@Param('id') id: string, @Body() dto: WithdrawOrderAdjustmentDto, @CurrentUser() staff: { sub: string }) {
     return this.adjustments.withdraw(id, staff.sub, dto.reason);
+  }
+
+  /** "Xác nhận thay khách": the customer agreed by phone / Zalo… — apply the proposal for them. */
+  @Post(':id/adjustment/accept-on-behalf')
+  @Roles(StaffRole.SUPER_ADMIN, StaffRole.ADMIN)
+  acceptOnBehalf(
+    @Param('id') id: string,
+    @Body() dto: AcceptOrderAdjustmentOnBehalfDto,
+    @CurrentUser() staff: { sub: string; email?: string },
+  ) {
+    return this.adjustments.acceptOnBehalf(id, { staffId: staff.sub, staffName: staff.email }, dto);
   }
 
   /** "Đã hoàn tiền chênh lệch" / "Đã nhận tiền thêm". */

@@ -20,7 +20,13 @@ import {
   ValidateBy,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
-import { EInvoiceBuyerType, OrderStatus, PaymentAccountType, PaymentMethod } from '../schemas/order.schema';
+import {
+  AdjustmentConfirmChannel,
+  EInvoiceBuyerType,
+  OrderStatus,
+  PaymentAccountType,
+  PaymentMethod,
+} from '../schemas/order.schema';
 import { OldAddressInputDto } from '../../locations/dto/old-address-input.dto';
 
 /** Shared with shopee-order-mapping.util.ts (masked/invalid Shopee phone detection) —
@@ -295,6 +301,16 @@ export class AcceptOrderAdjustmentDto {
   @IsOptional() @ValidateNested() @Type(() => RefundAccountDto) refundAccount?: RefundAccountDto;
   @IsOptional() @IsEnum(PaymentMethod, { message: 'Vui lòng chọn hình thức thanh toán phần còn lại' })
   extraPaymentMethod?: PaymentMethod;
+}
+
+/** "Xác nhận thay khách": the customer agreed outside the storefront (phone, Zalo…) and a staff
+ * member accepts for them — with the same refund account / payment choice the customer would give,
+ * plus where the customer agreed. */
+export class AcceptOrderAdjustmentOnBehalfDto extends AcceptOrderAdjustmentDto {
+  @IsEnum(AdjustmentConfirmChannel, { message: 'Vui lòng chọn kênh khách hàng đã xác nhận' })
+  channel: AdjustmentConfirmChannel;
+
+  @IsOptional() @Transform(trim) @IsString() @MaxLength(500) note?: string;
 }
 
 export class RejectOrderAdjustmentDto {

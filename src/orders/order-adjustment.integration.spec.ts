@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import mongoose, { Connection, Model, Types } from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import {
+  AdjustmentConfirmChannel,
   AdjustmentSettlementStatus,
   AdjustmentSettlementType,
   Order,
@@ -83,7 +84,10 @@ function build() {
       return PRODUCTS[id];
     }),
   };
-  const mail = { sendOrderAdjustmentProposed: jest.fn().mockResolvedValue(undefined) };
+  const mail = {
+    sendOrderAdjustmentProposed: jest.fn().mockResolvedValue(undefined),
+    sendOrderAdjustmentAcceptedOnBehalf: jest.fn().mockResolvedValue(undefined),
+  };
   const orders = new OrdersService(
     OrderModel, VersionModel, products as never, {} as never, audit, {} as never, users as never, {} as never,
     notifications, bankTransfer,
@@ -299,6 +303,108 @@ describe('Higher total → customer pays the rest', () => {
     const delivered = await svc.orders.updateStatus(id, { status: OrderStatus.DELIVERED }, staffId, StaffRole.SUPER_ADMIN);
     expect(delivered.paidAmount).toBe(772000);
     expect(delivered.adjustment?.settlement).toMatchObject({ status: AdjustmentSettlementStatus.COMPLETED, completedBy: 'system' });
+  });
+});
+
+describe('Staff accepts for the customer ("Xác nhận thay khách")', () => {
+  it('refund: applies the proposal with the account the customer gave, records who/where, tells owner + customer', async () => {
+    const svc = build();
+    const order = await seedOrder();
+    const id = order._id.toString();
+    await svc.adjustments.propose(id, STAFF, { items: [lamp(1)], reason: 'Bớt 1 đèn' });
+
+    const ADMIN = { staffId: new Types.ObjectId().toString(), staffName: 'admin@luxe-glow.vn' };
+    // Same inputs as the customer would give: a refund needs the account.
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, ADMIN, { number: 1, channel: AdjustmentConfirmChannel.ZALO }),
+    ).rejects.toThrow(/tài khoản ngân hàng/);
+
+    const accepted = await svc.adjustments.acceptOnBehalf(id, ADMIN, {
+      number: 1, channel: AdjustmentConfirmChannel.ZALO, note: 'Khách nhắn Zalo 10:15 đồng ý', refundAccount: REFUND_ACCOUNT,
+    });
+    expect(accepted).toMatchObject({ total: 272000, paidAmount: 522000 });
+    expect(accepted.adjustment).toMatchObject({
+      status: OrderAdjustmentStatus.ACCEPTED,
+      onBehalf: { staffId: ADMIN.staffId, staffName: ADMIN.staffName, channel: AdjustmentConfirmChannel.ZALO, note: 'Khách nhắn Zalo 10:15 đồng ý' },
+      settlement: { type: AdjustmentSettlementType.REFUND, amount: 250000, refundAccount: REFUND_ACCOUNT },
+    });
+
+    const version = await VersionModel.findOne({ orderId: order._id }).sort({ versionNumber: -1 }).lean();
+    expect(version).toMatchObject({ changedBy: ADMIN.staffId, changedByType: 'staff' });
+    expect(version?.changeNote).toContain('Xác nhận thay khách');
+    expect(version?.changeNote).toContain('Zalo');
+    expect(svc.audit.log).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'STAFF_ACCEPT_ORDER_ADJUSTMENT_ON_BEHALF', actorId: ADMIN.staffId, actorType: 'staff',
+    }));
+    await new Promise((r) => setImmediate(r));
+    expect(svc.mail.sendOrderAdjustmentAcceptedOnBehalf).toHaveBeenCalledWith(
+      'b@example.com',
+      expect.objectContaining({
+        channelLabel: 'Zalo', beforeTotal: 522000, afterTotal: 272000,
+        settlement: expect.objectContaining({ type: 'REFUND', amount: 250000 }),
+      }),
+    );
+
+    await svc.notifications.runOnce();
+    const text = sentTexts()[0];
+    expect(text).toContain('ĐÃ XÁC NHẬN THAY KHÁCH');
+    expect(text).toContain('qua Zalo');
+    expect(text).toContain('admin@luxe-glow.vn');
+    expect(text).toContain('Cần hoàn lại cho khách: 250.000đ');
+
+    // Already answered → neither side can accept again.
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, ADMIN, { number: 1, channel: AdjustmentConfirmChannel.PHONE, refundAccount: REFUND_ACCOUNT }),
+    ).rejects.toThrow(/đã được xác nhận thay khách/);
+    await expect(svc.adjustments.accept(id, userId, { number: 1, refundAccount: REFUND_ACCOUNT })).rejects.toThrow(/đã đồng ý/);
+  });
+
+  it('extra payment by VietQR gets the same reference; refused once rejected / withdrawn / cancelled / stale', async () => {
+    const svc = build();
+    const order = await seedOrder();
+    const id = order._id.toString();
+
+    await svc.adjustments.propose(id, STAFF, { items: [lamp(3)], reason: 'Thêm 1 đèn' });
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, STAFF, { number: 1, channel: AdjustmentConfirmChannel.PHONE }),
+    ).rejects.toThrow(/hình thức thanh toán/);
+    const accepted = await svc.adjustments.acceptOnBehalf(id, STAFF, {
+      number: 1, channel: AdjustmentConfirmChannel.PHONE, extraPaymentMethod: PaymentMethod.BANK_TRANSFER,
+    });
+    expect(accepted.adjustment?.settlement).toMatchObject({
+      method: PaymentMethod.BANK_TRANSFER, amount: 250000, reference: `LG${id.slice(-8).toUpperCase()}T1`,
+    });
+    // The customer pays it from their order page as usual.
+    expect(await svc.adjustments.getExtraPaymentForUser(id, userId)).toMatchObject({ amount: 250000, payable: true });
+    await svc.adjustments.completeSettlement(id, STAFF, {});
+
+    // Rejected by the customer → staff can't flip it.
+    await svc.adjustments.propose(id, STAFF, { items: [lamp(3, 'Trắng')], reason: 'Đổi màu' });
+    await svc.adjustments.reject(id, userId, { number: 2 });
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, STAFF, { number: 2, channel: AdjustmentConfirmChannel.ZALO, extraPaymentMethod: PaymentMethod.COD }),
+    ).rejects.toThrow(/đã từ chối/);
+
+    // Withdrawn.
+    await svc.adjustments.propose(id, STAFF, { items: [lamp(2)], reason: 'Bớt lại 1' });
+    await svc.adjustments.withdraw(id, staffId);
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, STAFF, { number: 3, channel: AdjustmentConfirmChannel.ZALO, refundAccount: REFUND_ACCOUNT }),
+    ).rejects.toThrow(/thu hồi/);
+
+    // Paid amount changed since the proposal.
+    await svc.adjustments.propose(id, STAFF, { items: [lamp(2)], reason: 'Bớt lại 1' });
+    await OrderModel.updateOne({ _id: order._id }, { $inc: { paidAmount: 1000 } });
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, STAFF, { number: 4, channel: AdjustmentConfirmChannel.ZALO, refundAccount: REFUND_ACCOUNT }),
+    ).rejects.toThrow(/thu hồi và tạo đề xuất mới/);
+    await OrderModel.updateOne({ _id: order._id }, { $inc: { paidAmount: -1000 } });
+
+    // Order cancelled → the proposal goes with it.
+    await svc.orders.updateStatus(id, { status: OrderStatus.CANCELLED }, staffId, StaffRole.SUPER_ADMIN);
+    await expect(
+      svc.adjustments.acceptOnBehalf(id, STAFF, { number: 4, channel: AdjustmentConfirmChannel.ZALO, refundAccount: REFUND_ACCOUNT }),
+    ).rejects.toThrow(/thu hồi/);
   });
 });
 

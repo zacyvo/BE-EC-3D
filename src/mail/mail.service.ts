@@ -92,6 +92,62 @@ export class MailService {
     });
   }
 
+  /** Báo khách: shop đã cập nhật đơn theo điều chỉnh mà khách đồng ý qua điện thoại / Zalo…
+   * (nhân viên "Xác nhận thay khách") — để khách kiểm tra lại và báo shop nếu không đúng. */
+  async sendOrderAdjustmentAcceptedOnBehalf(
+    to: string,
+    data: {
+      customerName: string;
+      orderCode: string;
+      /** e.g. "Zalo", "điện thoại". */
+      channelLabel: string;
+      beforeTotal: number;
+      afterTotal: number;
+      settlement?: {
+        type: 'REFUND' | 'EXTRA_PAYMENT';
+        amount: number;
+        method?: string;
+        refundAccount?: { bankName: string; accountNumber: string; accountHolder: string };
+      };
+      orderUrl: string;
+    },
+  ): Promise<void> {
+    if (!this.config.get<string>('MAIL_USER')) return;
+    const vnd = (n: number) => `${new Intl.NumberFormat('vi-VN').format(Math.round(n))}đ`;
+    const st = data.settlement;
+    const settlementLine = !st
+      ? ''
+      : st.type === 'REFUND'
+        ? `<p style="color:#065f46">Luxe Glow sẽ hoàn lại <strong>${vnd(st.amount)}</strong>${
+            st.refundAccount
+              ? ` về tài khoản ${escapeHtml(st.refundAccount.bankName)} ${escapeHtml(st.refundAccount.accountNumber)} (${escapeHtml(st.refundAccount.accountHolder)})`
+              : ''
+          }.</p>`
+        : st.method === 'BANK_TRANSFER'
+          ? `<p style="color:#92400e">Bạn cần thanh toán thêm <strong>${vnd(st.amount)}</strong> bằng chuyển khoản — mã QR có trong trang đơn hàng.</p>`
+          : `<p style="color:#92400e">Bạn thanh toán thêm <strong>${vnd(st.amount)}</strong> cho shipper khi nhận hàng (COD).</p>`;
+    await this.transporter.sendMail({
+      from: `"Luxe Glow" <${this.config.get<string>('MAIL_USER')}>`,
+      to,
+      subject: `Đơn hàng ${data.orderCode} đã được cập nhật theo xác nhận của bạn`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #e5e7eb;padding:32px;">
+          <h2 style="color:#111827;margin-top:0">Đơn hàng đã được cập nhật</h2>
+          <p style="color:#374151">Xin chào ${escapeHtml(data.customerName)},</p>
+          <p style="color:#374151">Theo xác nhận của bạn qua <strong>${escapeHtml(data.channelLabel)}</strong>, Luxe Glow đã cập nhật đơn hàng <strong>${escapeHtml(data.orderCode)}</strong> theo đề xuất điều chỉnh.</p>
+          <p style="color:#374151">Tổng tiền: ${vnd(data.beforeTotal)} → <strong>${vnd(data.afterTotal)}</strong></p>
+          ${settlementLine}
+          <p style="color:#374151">Nếu thông tin chưa đúng, vui lòng liên hệ Luxe Glow ngay.</p>
+          <p style="text-align:center;margin:24px 0">
+            <a href="${escapeHtml(data.orderUrl)}" style="background:#111827;color:#fff;text-decoration:none;padding:12px 24px;border-radius:999px;font-weight:600">Xem đơn hàng</a>
+          </p>
+          <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0">
+          <p style="color:#9ca3af;font-size:12px;text-align:center">Luxe Glow — Không trả lời email này</p>
+        </div>
+      `,
+    });
+  }
+
   /** Gửi hoá đơn điện tử (VAT) đã phát hành cho khách đã yêu cầu xuất hoá đơn khi đặt hàng.
    * Đính kèm PDF nếu tải được từ EasyInvoice; link + khoá mở hoá đơn luôn có trong email. */
   async sendEInvoiceIssued(

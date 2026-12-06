@@ -417,7 +417,8 @@ const OrderPaymentSchema = SchemaFactory.createForClass(OrderPayment);
 /** Shop-initiated edit of an order the customer may already have paid for ("Điều chỉnh đơn hàng",
  * see orders/order-adjustment.service.ts):
  *  PROPOSED (Super Admin sent the new version — the order itself is unchanged) →
- *  ACCEPTED (customer agreed: the new version is applied) | REJECTED (customer declined: order
+ *  ACCEPTED (customer agreed — on the storefront, or told the shop and a staff member accepted for
+ *  them, see `onBehalf` — the new version is applied) | REJECTED (customer declined: order
  *  unchanged) | WITHDRAWN (shop took the proposal back, or the order was cancelled). */
 export enum OrderAdjustmentStatus {
   PROPOSED = 'PROPOSED',
@@ -483,6 +484,37 @@ export class AdjustmentSettlement {
 
 const AdjustmentSettlementSchema = SchemaFactory.createForClass(AdjustmentSettlement);
 
+/** Where the customer told the shop they agree, when a staff member accepts on their behalf. */
+export enum AdjustmentConfirmChannel {
+  PHONE = 'PHONE',
+  ZALO = 'ZALO',
+  FACEBOOK = 'FACEBOOK',
+  IN_PERSON = 'IN_PERSON',
+  OTHER = 'OTHER',
+}
+
+/** Vietnamese labels of AdjustmentConfirmChannel — "khách đồng ý qua <label>". */
+export const ADJUSTMENT_CONFIRM_CHANNEL_LABELS: Record<AdjustmentConfirmChannel, string> = {
+  [AdjustmentConfirmChannel.PHONE]: 'điện thoại',
+  [AdjustmentConfirmChannel.ZALO]: 'Zalo',
+  [AdjustmentConfirmChannel.FACEBOOK]: 'Facebook/Messenger',
+  [AdjustmentConfirmChannel.IN_PERSON]: 'trực tiếp tại shop',
+  [AdjustmentConfirmChannel.OTHER]: 'kênh khác',
+};
+
+/** "Xác nhận thay khách": a staff member accepted the proposal for the customer (who agreed by
+ * phone / chat…). Absent when the customer accepted on the storefront. */
+@Schema({ _id: false })
+export class AdjustmentOnBehalf {
+  @Prop({ required: true }) staffId: string;
+  @Prop() staffName?: string;
+  @Prop({ required: true, enum: Object.values(AdjustmentConfirmChannel) }) channel: AdjustmentConfirmChannel;
+  /** What the customer said / evidence (e.g. "Khách nhắn Zalo 10:15 đồng ý đổi màu"). */
+  @Prop() note?: string;
+}
+
+const AdjustmentOnBehalfSchema = SchemaFactory.createForClass(AdjustmentOnBehalf);
+
 @Schema({ _id: false })
 export class OrderAdjustment {
   /** 1, 2, … per order — part of the extra-payment reference and of notification dedup keys. */
@@ -501,6 +533,8 @@ export class OrderAdjustment {
   /** after.total − paidAmountAtProposal when something was paid (< 0 refund, > 0 extra), else 0. */
   @Prop({ required: true }) balance: number;
   @Prop() respondedAt?: Date;
+  /** Set when a staff member accepted for the customer instead of the customer themselves. */
+  @Prop({ type: AdjustmentOnBehalfSchema }) onBehalf?: AdjustmentOnBehalf;
   @Prop() rejectReason?: string;
   @Prop() withdrawnAt?: Date;
   @Prop() withdrawnBy?: string;

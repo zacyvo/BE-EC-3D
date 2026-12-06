@@ -11,6 +11,8 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
+  ADJUSTMENT_CONFIRM_CHANNEL_LABELS,
+  AdjustmentOnBehalf,
   AdjustmentSettlement,
   AdjustmentSettlementStatus,
   AdjustmentSettlementType,
@@ -32,6 +34,7 @@ import {
 import { OrderVersion, OrderVersionDocument } from './schemas/order-version.schema';
 import {
   AcceptOrderAdjustmentDto,
+  AcceptOrderAdjustmentOnBehalfDto,
   CompleteAdjustmentSettlementDto,
   ProposeOrderAdjustmentDto,
   RejectOrderAdjustmentDto,
@@ -67,6 +70,9 @@ export interface AdjustmentPaymentInstructions {
 /** Order id suffix lengths tried for the extra-payment reference ("LG" + suffix + "T" + n): the
  * 8-char admin display code first, a longer one only if that ever collides (unique index). */
 const EXTRA_REFERENCE_SUFFIX_LENGTHS = [8, 16];
+
+/** Who accepts a proposal: the customer on the storefront, or a staff member for them. */
+type AcceptActor = { kind: 'customer'; userId: string } | { kind: 'staff'; staffId: string; onBehalf: AdjustmentOnBehalf };
 
 function formatVnd(amount: number): string {
   return `${new Intl.NumberFormat('vi-VN').format(Math.round(amount))}đ`;
@@ -111,7 +117,8 @@ const sameVariant = (a?: string, b?: string) => (a?.trim() || '') === (b?.trim()
  *  1. propose(): the new version is stored next to the order (`order.adjustment.after`); the
  *     order itself does NOT change. The customer is emailed (best effort).
  *  2. The customer accepts (→ the new version is applied in one guarded update) or rejects
- *     (→ nothing changes). The owner's Zalo Bot is notified either way.
+ *     (→ nothing changes). The owner's Zalo Bot is notified either way. A customer who agreed by
+ *     phone / chat can be accepted for by a staff member ("Xác nhận thay khách", `onBehalf`).
  *  3. The difference is settled against what the customer had PAID (`paidAmount`), not the old
  *     total: less → the shop refunds the excess to the account the customer gave; more → the
  *     customer pays the rest by COD (collected on delivery) or by VietQR transfer (own reference
@@ -233,6 +240,26 @@ export class OrderAdjustmentService {
     return updated;
   }
 
+  /** "Xác nhận thay khách": the customer agreed by phone / chat and a staff member accepts the
+   * pending proposal for them — applied exactly as if the customer had clicked "Đồng ý". */
+  async acceptOnBehalf(
+    orderId: string,
+    staff: { staffId: string; staffName?: string },
+    dto: AcceptOrderAdjustmentOnBehalfDto,
+  ): Promise<OrderDocument> {
+    const order = await this.loadOrder(orderId);
+    return this.applyAcceptance(order, dto, {
+      kind: 'staff',
+      staffId: staff.staffId,
+      onBehalf: {
+        staffId: staff.staffId,
+        ...(staff.staffName ? { staffName: staff.staffName } : {}),
+        channel: dto.channel,
+        ...(dto.note ? { note: dto.note } : {}),
+      },
+    });
+  }
+
   /** Records that the shop sent the refund / received the extra payment (no money moves here).
    * `paidAmount` keeps meaning "what the shop holds": − refund, + extra payment. */
   async completeSettlement(
@@ -304,98 +331,7 @@ export class OrderAdjustmentService {
 
   async accept(orderId: string, userId: string, dto: AcceptOrderAdjustmentDto): Promise<OrderDocument> {
     const order = await this.loadOrderForUser(orderId, userId);
-    const adj = this.openProposal(order, dto.number);
-    if (order.paidAmount !== adj.paidAmountAtProposal || order.total !== adj.before.total) {
-      throw new BadRequestException('Đơn hàng vừa thay đổi — vui lòng chờ shop gửi lại đề xuất điều chỉnh');
-    }
-
-    const settlement = this.buildSettlement(adj, dto, order.payment?.bankAccount?.accountType);
-    const after = adj.after;
-    const vatAmount =
-      order.einvoiceRequest &&
-      [EInvoiceRequestStatus.PENDING, EInvoiceRequestStatus.APPROVED].includes(order.einvoiceRequest.status)
-        ? computeOrderVat(after).vatAmount
-        : undefined;
-
-    const outboxEvents = this.orderNotifications.adjustmentRespondedOutboxEvents(adj.number);
-    const apply = (reference?: string) =>
-      this.orderModel
-        .findOneAndUpdate(
-          {
-            _id: order._id,
-            userId: order.userId,
-            'adjustment.number': adj.number,
-            'adjustment.status': OrderAdjustmentStatus.PROPOSED,
-            status: { $in: ORDER_ADJUSTABLE_STATUSES },
-            total: adj.before.total,
-            paidAmount: adj.paidAmountAtProposal,
-          },
-          {
-            $set: {
-              items: after.items,
-              shippingInfo: after.shippingInfo,
-              subtotal: after.subtotal,
-              discountAmount: after.discountAmount,
-              shippingFee: after.shippingFee,
-              shippingDiscount: after.shippingDiscount,
-              total: after.total,
-              ...(after.customerNote ? { customerNote: after.customerNote } : {}),
-              ...(vatAmount !== undefined ? { 'einvoiceRequest.vatAmount': vatAmount } : {}),
-              'adjustment.status': OrderAdjustmentStatus.ACCEPTED,
-              'adjustment.respondedAt': new Date(),
-              ...(settlement ? { 'adjustment.settlement': { ...settlement, ...(reference ? { reference } : {}) } } : {}),
-            },
-            ...(after.customerNote ? {} : { $unset: { customerNote: 1 } }),
-            $inc: { currentVersion: 1 },
-            ...(outboxEvents.length ? { $addToSet: { pendingNotificationEvents: { $each: outboxEvents } } } : {}),
-          },
-          { new: true },
-        )
-        .exec();
-
-    let updated: OrderDocument | null = null;
-    if (settlement?.method === PaymentMethod.BANK_TRANSFER) {
-      for (const [i, length] of EXTRA_REFERENCE_SUFFIX_LENGTHS.entries()) {
-        const reference = `${PAYMENT_REFERENCE_PREFIX}${order._id.toString().slice(-length).toUpperCase()}T${adj.number}`;
-        try {
-          updated = await apply(reference);
-          break;
-        } catch (err) {
-          const e = err as { code?: number; keyPattern?: Record<string, unknown> };
-          const taken = e.code === 11000 && !!e.keyPattern?.['adjustment.settlement.reference'];
-          if (!taken || i === EXTRA_REFERENCE_SUFFIX_LENGTHS.length - 1) throw err;
-        }
-      }
-    } else {
-      updated = await apply();
-    }
-    if (!updated) {
-      const latest = await this.loadOrderForUser(orderId, userId);
-      this.openProposal(latest, dto.number); // throws the specific reason when it's no longer open
-      throw new BadRequestException('Đơn hàng vừa thay đổi — vui lòng tải lại trang');
-    }
-
-    // An unpaid bank-transfer order: the amount to transfer follows the new total.
-    if (this.bankTransfer && updated.payment?.status === PaymentStatus.PENDING_PAYMENT) {
-      updated = await this.bankTransfer.syncAmount(updated);
-    }
-
-    await this.saveVersion(updated, userId, 'user', `Khách hàng đồng ý điều chỉnh đơn lần ${adj.number}`);
-    await this.auditService.log({
-      actorId: userId,
-      actorType: 'user',
-      action: 'USER_ACCEPT_ORDER_ADJUSTMENT',
-      module: 'orders',
-      targetId: orderId,
-      beforeData: { total: adj.before.total, paidAmount: adj.paidAmountAtProposal },
-      afterData: {
-        total: updated.total,
-        number: adj.number,
-        settlement: settlement ? { type: settlement.type, amount: settlement.amount, method: settlement.method } : null,
-      },
-    });
-    this.orderNotifications.kick();
-    return updated;
+    return this.applyAcceptance(order, dto, { kind: 'customer', userId });
   }
 
   async reject(orderId: string, userId: string, dto: RejectOrderAdjustmentDto): Promise<OrderDocument> {
@@ -488,6 +424,128 @@ export class OrderAdjustmentService {
   }
 
   // ─── Internals ────────────────────────────────────────────────────────────
+
+  /** Applies the open proposal `dto.number` to the order (one guarded update) and records how the
+   * difference is settled. Shared by the customer's "Đồng ý" and the staff's "Xác nhận thay khách". */
+  private async applyAcceptance(order: OrderDocument, dto: AcceptOrderAdjustmentDto, actor: AcceptActor): Promise<OrderDocument> {
+    const byStaff = actor.kind === 'staff';
+    const adj = this.openProposal(order, dto.number, { byStaff });
+    if (order.paidAmount !== adj.paidAmountAtProposal || order.total !== adj.before.total) {
+      throw new BadRequestException(
+        byStaff
+          ? 'Tổng tiền hoặc số tiền khách đã trả đã thay đổi kể từ lúc đề xuất — vui lòng thu hồi và tạo đề xuất mới'
+          : 'Đơn hàng vừa thay đổi — vui lòng chờ shop gửi lại đề xuất điều chỉnh',
+      );
+    }
+
+    const settlement = this.buildSettlement(adj, dto, order.payment?.bankAccount?.accountType);
+    const after = adj.after;
+    const vatAmount =
+      order.einvoiceRequest &&
+      [EInvoiceRequestStatus.PENDING, EInvoiceRequestStatus.APPROVED].includes(order.einvoiceRequest.status)
+        ? computeOrderVat(after).vatAmount
+        : undefined;
+
+    const outboxEvents = this.orderNotifications.adjustmentRespondedOutboxEvents(adj.number);
+    const apply = (reference?: string) =>
+      this.orderModel
+        .findOneAndUpdate(
+          {
+            _id: order._id,
+            userId: order.userId,
+            'adjustment.number': adj.number,
+            'adjustment.status': OrderAdjustmentStatus.PROPOSED,
+            status: { $in: ORDER_ADJUSTABLE_STATUSES },
+            total: adj.before.total,
+            paidAmount: adj.paidAmountAtProposal,
+          },
+          {
+            $set: {
+              items: after.items,
+              shippingInfo: after.shippingInfo,
+              subtotal: after.subtotal,
+              discountAmount: after.discountAmount,
+              shippingFee: after.shippingFee,
+              shippingDiscount: after.shippingDiscount,
+              total: after.total,
+              ...(after.customerNote ? { customerNote: after.customerNote } : {}),
+              ...(vatAmount !== undefined ? { 'einvoiceRequest.vatAmount': vatAmount } : {}),
+              'adjustment.status': OrderAdjustmentStatus.ACCEPTED,
+              'adjustment.respondedAt': new Date(),
+              ...(actor.kind === 'staff' ? { 'adjustment.onBehalf': actor.onBehalf } : {}),
+              ...(settlement ? { 'adjustment.settlement': { ...settlement, ...(reference ? { reference } : {}) } } : {}),
+            },
+            ...(after.customerNote ? {} : { $unset: { customerNote: 1 } }),
+            $inc: { currentVersion: 1 },
+            ...(outboxEvents.length ? { $addToSet: { pendingNotificationEvents: { $each: outboxEvents } } } : {}),
+          },
+          { new: true },
+        )
+        .exec();
+
+    let updated: OrderDocument | null = null;
+    if (settlement?.method === PaymentMethod.BANK_TRANSFER) {
+      for (const [i, length] of EXTRA_REFERENCE_SUFFIX_LENGTHS.entries()) {
+        const reference = `${PAYMENT_REFERENCE_PREFIX}${order._id.toString().slice(-length).toUpperCase()}T${adj.number}`;
+        try {
+          updated = await apply(reference);
+          break;
+        } catch (err) {
+          const e = err as { code?: number; keyPattern?: Record<string, unknown> };
+          const taken = e.code === 11000 && !!e.keyPattern?.['adjustment.settlement.reference'];
+          if (!taken || i === EXTRA_REFERENCE_SUFFIX_LENGTHS.length - 1) throw err;
+        }
+      }
+    } else {
+      updated = await apply();
+    }
+    if (!updated) {
+      const latest = await this.loadOrder(order._id.toString());
+      this.openProposal(latest, dto.number, { byStaff }); // throws the specific reason when it's no longer open
+      throw new BadRequestException(byStaff ? 'Đơn hàng vừa được cập nhật — vui lòng tải lại và thử lại' : 'Đơn hàng vừa thay đổi — vui lòng tải lại trang');
+    }
+
+    // An unpaid bank-transfer order: the amount to transfer follows the new total.
+    if (this.bankTransfer && updated.payment?.status === PaymentStatus.PENDING_PAYMENT) {
+      updated = await this.bankTransfer.syncAmount(updated);
+    }
+
+    const settlementLog = settlement ? { type: settlement.type, amount: settlement.amount, method: settlement.method } : null;
+    if (actor.kind === 'staff') {
+      const { channel, note } = actor.onBehalf;
+      await this.saveVersion(
+        updated,
+        actor.staffId,
+        'staff',
+        `Xác nhận thay khách điều chỉnh đơn lần ${adj.number} (khách đồng ý qua ${ADJUSTMENT_CONFIRM_CHANNEL_LABELS[channel]})${note ? `: ${note}` : ''}`,
+      );
+      await this.auditService.log({
+        actorId: actor.staffId,
+        actorType: 'staff',
+        action: 'STAFF_ACCEPT_ORDER_ADJUSTMENT_ON_BEHALF',
+        module: 'orders',
+        targetId: order._id.toString(),
+        beforeData: { total: adj.before.total, paidAmount: adj.paidAmountAtProposal },
+        afterData: { total: updated.total, number: adj.number, channel, note, settlement: settlementLog },
+      });
+      this.emailAcceptedOnBehalf(updated).catch((err) =>
+        this.logger.warn(`Không gửi được email xác nhận điều chỉnh đơn ${displayCode(updated!)}: ${(err as Error).message}`),
+      );
+    } else {
+      await this.saveVersion(updated, actor.userId, 'user', `Khách hàng đồng ý điều chỉnh đơn lần ${adj.number}`);
+      await this.auditService.log({
+        actorId: actor.userId,
+        actorType: 'user',
+        action: 'USER_ACCEPT_ORDER_ADJUSTMENT',
+        module: 'orders',
+        targetId: order._id.toString(),
+        beforeData: { total: adj.before.total, paidAmount: adj.paidAmountAtProposal },
+        afterData: { total: updated.total, number: adj.number, settlement: settlementLog },
+      });
+    }
+    this.orderNotifications.kick();
+    return updated;
+  }
 
   private async loadOrder(orderId: string): Promise<OrderDocument> {
     if (!Types.ObjectId.isValid(orderId)) throw new NotFoundException('Không tìm thấy đơn hàng');
@@ -615,15 +673,33 @@ export class OrderAdjustmentService {
   private openProposal(
     order: OrderDocument,
     number: number,
-    { allowNonAdjustableStatus = false }: { allowNonAdjustableStatus?: boolean } = {},
+    { allowNonAdjustableStatus = false, byStaff = false }: { allowNonAdjustableStatus?: boolean; byStaff?: boolean } = {},
   ): OrderAdjustment {
     const adj = order.adjustment;
     if (!adj || adj.number !== number) throw new BadRequestException('Đề xuất điều chỉnh không còn hiệu lực — vui lòng tải lại trang');
-    if (adj.status === OrderAdjustmentStatus.ACCEPTED) throw new BadRequestException('Bạn đã đồng ý đề xuất điều chỉnh này');
-    if (adj.status === OrderAdjustmentStatus.REJECTED) throw new BadRequestException('Bạn đã từ chối đề xuất điều chỉnh này');
-    if (adj.status === OrderAdjustmentStatus.WITHDRAWN) throw new BadRequestException('Shop đã thu hồi đề xuất điều chỉnh này');
+    if (adj.status === OrderAdjustmentStatus.ACCEPTED) {
+      throw new BadRequestException(
+        !byStaff
+          ? 'Bạn đã đồng ý đề xuất điều chỉnh này'
+          : adj.onBehalf
+            ? 'Đề xuất này đã được xác nhận thay khách trước đó'
+            : 'Khách hàng đã tự đồng ý đề xuất này',
+      );
+    }
+    if (adj.status === OrderAdjustmentStatus.REJECTED) {
+      throw new BadRequestException(
+        byStaff ? 'Khách hàng đã từ chối đề xuất này — vui lòng tạo đề xuất mới nếu khách đổi ý' : 'Bạn đã từ chối đề xuất điều chỉnh này',
+      );
+    }
+    if (adj.status === OrderAdjustmentStatus.WITHDRAWN) {
+      throw new BadRequestException(byStaff ? 'Đề xuất điều chỉnh này đã được thu hồi' : 'Shop đã thu hồi đề xuất điều chỉnh này');
+    }
     if (!allowNonAdjustableStatus && !ORDER_ADJUSTABLE_STATUSES.includes(order.status)) {
-      throw new BadRequestException('Đơn hàng không còn điều chỉnh được ở trạng thái hiện tại — vui lòng liên hệ shop');
+      throw new BadRequestException(
+        byStaff
+          ? 'Đơn hàng không còn ở trạng thái điều chỉnh được (Chờ xác nhận / Đã xác nhận / Đang chuẩn bị hàng)'
+          : 'Đơn hàng không còn điều chỉnh được ở trạng thái hiện tại — vui lòng liên hệ shop',
+      );
     }
     return adj;
   }
@@ -724,6 +800,34 @@ export class OrderAdjustmentService {
       beforeTotal: adj.before.total,
       afterTotal: adj.after.total,
       balance: adj.balance,
+      orderUrl: `${base}/orders/${order._id.toString()}`,
+    });
+  }
+
+  /** Tells the customer their order was updated on the strength of what they told the shop. */
+  private async emailAcceptedOnBehalf(order: OrderDocument): Promise<void> {
+    const adj = order.adjustment;
+    if (!this.mail || !adj?.onBehalf) return;
+    const user = await this.usersService.findById(order.userId.toString());
+    if (!user?.email || user.isGuest) return;
+    const base = this.config.get<string>('FRONTEND_URL', 'http://localhost:3000').replace(/\/+$/, '');
+    const st = adj.settlement;
+    await this.mail.sendOrderAdjustmentAcceptedOnBehalf(user.email, {
+      customerName: user.name || order.shippingInfo.recipientName,
+      orderCode: displayCode(order),
+      channelLabel: ADJUSTMENT_CONFIRM_CHANNEL_LABELS[adj.onBehalf.channel],
+      beforeTotal: adj.before.total,
+      afterTotal: adj.after.total,
+      ...(st
+        ? {
+            settlement: {
+              type: st.type,
+              amount: st.amount,
+              ...(st.method ? { method: st.method } : {}),
+              ...(st.refundAccount ? { refundAccount: st.refundAccount } : {}),
+            },
+          }
+        : {}),
       orderUrl: `${base}/orders/${order._id.toString()}`,
     });
   }
