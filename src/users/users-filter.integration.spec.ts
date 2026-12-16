@@ -140,6 +140,15 @@ describe('admin customer list filters', () => {
     expect(await orders.getUserStats(ids['an@test.vn'].toString())).toEqual({
       totalOrders: 3, deliveredOrders: 2, totalSpent: 260_000, totalDiscount: 57_000,
     });
+    // "Tổng đơn" links to the order list filtered by this user — both must show the same number
+    // (deleted orders excluded), with or without a search term.
+    const userId = ids['an@test.vn'].toString();
+    for (const search of [undefined, 'an@test.vn']) {
+      const list = await orders.findAllAdmin({ page: 1, limit: 15, userId, search });
+      expect(list.total).toBe(3);
+      expect(list.data).toHaveLength(3);
+    }
+    expect(await orders.findAllAdmin({ page: 1, limit: 15, userId, search: 'binh@gmail.com' })).toMatchObject({ total: 0 });
   });
 
   it('rejects unknown values and impossible dates', async () => {

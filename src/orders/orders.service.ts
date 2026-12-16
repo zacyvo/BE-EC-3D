@@ -1004,13 +1004,13 @@ export class OrdersService {
       // Escape special regex chars to prevent ReDoS
       const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-      const baseMatch: Record<string, unknown> = {};
+      const baseMatch: Record<string, unknown> = { isDeleted: { $ne: true } };
       if (status) baseMatch.status = status;
       if (userId) baseMatch.userId = new Types.ObjectId(userId);
       if (einvoiceRequestStatus) baseMatch['einvoiceRequest.status'] = einvoiceRequestStatus;
 
       const pipeline: PipelineStage[] = [
-        ...(Object.keys(baseMatch).length ? [{ $match: baseMatch }] : []),
+        { $match: baseMatch },
         { $lookup: { from: 'users', localField: 'userId', foreignField: '_id', as: '_user' } },
         { $unwind: { path: '$_user', preserveNullAndEmptyArrays: true } },
         {
@@ -1049,7 +1049,8 @@ export class OrdersService {
       return { data: rows, total: countResult[0]?.total ?? 0, page, limit };
     }
 
-    const filter: Record<string, unknown> = {};
+    // Explicit: the schema's soft-delete hook covers find() but not countDocuments()/aggregate().
+    const filter: Record<string, unknown> = { isDeleted: { $ne: true } };
     if (status) filter.status = status;
     if (userId) filter.userId = new Types.ObjectId(userId);
     if (einvoiceRequestStatus) filter['einvoiceRequest.status'] = einvoiceRequestStatus;
