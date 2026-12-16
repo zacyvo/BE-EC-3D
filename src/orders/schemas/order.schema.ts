@@ -328,6 +328,8 @@ export enum PaymentVerificationStatus {
 export enum PaymentConfirmationSource {
   ZALO_ADMIN_BOT = 'ZALO_ADMIN_BOT',
   ADMIN_CMS = 'ADMIN_CMS',
+  /** POST /webhooks/payment (API key) — no person involved. */
+  WEBHOOK = 'WEBHOOK',
 }
 
 export enum PaymentHistoryAction {

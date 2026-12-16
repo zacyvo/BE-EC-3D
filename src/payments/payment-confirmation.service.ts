@@ -31,7 +31,7 @@ export type OrderRef =
 
 export interface ConfirmActor {
   source: PaymentConfirmationSource;
-  /** Staff id (CMS) or "zalo:<user id>" (Bot). */
+  /** Staff id (CMS), "zalo:<user id>" (Bot) or "webhook:payment". */
   actorId: string;
   actorName?: string;
   senderZaloId?: string;
@@ -41,6 +41,8 @@ export interface ConfirmActor {
 export interface ConfirmOptions {
   /** CMS: the amount the admin saw in the dialog — refuse if the order changed since. */
   expectedAmount?: number;
+  /** Webhook: the amount that reached the bank account — refuse unless it is the order total. */
+  receivedAmount?: number;
   /** Bot: the PROCESSING PaymentEvent row claimed for this webhook message. */
   eventId?: Types.ObjectId;
 }
@@ -51,6 +53,7 @@ export type ConfirmOutcome =
   | { result: PaymentEventResult.NOT_BANK_TRANSFER; order: OrderDocument }
   | { result: PaymentEventResult.INELIGIBLE; order: OrderDocument; reason: string }
   | { result: PaymentEventResult.AMOUNT_CHANGED; order: OrderDocument }
+  | { result: PaymentEventResult.AMOUNT_MISMATCH; order: OrderDocument; receivedAmount: number }
   | { result: PaymentEventResult.CONFLICT; order: OrderDocument }
   | { result: PaymentEventResult.NOT_FOUND; code: string }
   | { result: PaymentEventResult.AMBIGUOUS; code: string };
@@ -62,6 +65,18 @@ export type ResolveOutcome =
 /** Order statuses that move to PROCESSING ("Đang chuẩn bị hàng") once the payment is confirmed —
  * an order already further along (shipped / delivered) keeps its status. */
 export const AUTO_PREPARE_ON_PAYMENT_STATUSES = [OrderStatus.PENDING, OrderStatus.CONFIRMED];
+
+const SOURCE_LABELS: Record<PaymentConfirmationSource, string> = {
+  [PaymentConfirmationSource.ZALO_ADMIN_BOT]: 'Zalo Bot',
+  [PaymentConfirmationSource.ADMIN_CMS]: 'Admin CMS',
+  [PaymentConfirmationSource.WEBHOOK]: 'Webhook',
+};
+
+const CONFIRMED_BY_TYPE: Record<PaymentConfirmationSource, 'zalo' | 'staff' | 'system'> = {
+  [PaymentConfirmationSource.ZALO_ADMIN_BOT]: 'zalo',
+  [PaymentConfirmationSource.ADMIN_CMS]: 'staff',
+  [PaymentConfirmationSource.WEBHOOK]: 'system',
+};
 
 /** One row of the Zalo "Danh sách" answer. */
 export interface PendingBankTransfer {
@@ -99,6 +114,8 @@ export function describeConfirmOutcome(outcome: ConfirmOutcome): string {
       return outcome.reason;
     case PaymentEventResult.AMOUNT_CHANGED:
       return `Số tiền của đơn hàng ${orderCodeOf(outcome.order)} vừa thay đổi thành ${formatVnd(outcome.order.total)}. Vui lòng kiểm tra lại trước khi xác nhận.`;
+    case PaymentEventResult.AMOUNT_MISMATCH:
+      return `Đơn hàng ${orderCodeOf(outcome.order)} cần ${formatVnd(outcome.order.total)} nhưng nhận được ${formatVnd(outcome.receivedAmount)}. Vui lòng kiểm tra tài khoản ngân hàng và xác nhận thủ công.`;
     case PaymentEventResult.CONFLICT:
       return `Đơn hàng ${orderCodeOf(outcome.order)} vừa được cập nhật, vui lòng thử lại.`;
   }
@@ -106,9 +123,9 @@ export function describeConfirmOutcome(outcome: ConfirmOutcome): string {
 
 /**
  * The ONE place a bank-transfer order becomes PAID (PaymentConfirmationService in the spec).
- * Both the Zalo Bot command and the Admin CMS button call `confirm()`; callers authorize the
- * actor first. The transition PENDING_PAYMENT → PAID is a single conditional findOneAndUpdate,
- * so duplicates / concurrent confirmations produce exactly one success (and one history entry,
+ * The Zalo Bot command, the Admin CMS button and the payment webhook all call `confirm()`; callers
+ * authorize the actor first. The transition PENDING_PAYMENT → PAID is a single conditional
+ * findOneAndUpdate, so duplicates / concurrent confirmations produce exactly one success (and one history entry,
  * one version, one audit row). The same update moves a PENDING / CONFIRMED order to PROCESSING
  * ("Đang chuẩn bị hàng") — shop decision 2026-11-01; shipping / invoicing are never touched.
  */
@@ -401,6 +418,9 @@ export class PaymentConfirmationService {
     if (options.expectedAmount !== undefined && options.expectedAmount !== order.total) {
       return { result: PaymentEventResult.AMOUNT_CHANGED, order };
     }
+    if (options.receivedAmount !== undefined && options.receivedAmount !== order.total) {
+      return { result: PaymentEventResult.AMOUNT_MISMATCH, order, receivedAmount: options.receivedAmount };
+    }
 
     const now = new Date();
     const amount = order.total;
@@ -433,7 +453,7 @@ export class PaymentConfirmationService {
             'payment.history': {
               action: PaymentHistoryAction.CONFIRMED,
               at: now,
-              byType: actor.source === PaymentConfirmationSource.ZALO_ADMIN_BOT ? 'zalo' : 'staff',
+              byType: CONFIRMED_BY_TYPE[actor.source],
               by: actor.actorId,
               ...(actor.actorName ? { byName: actor.actorName } : {}),
               source: actor.source,
@@ -457,7 +477,7 @@ export class PaymentConfirmationService {
       return { result: PaymentEventResult.CONFLICT, order: latest };
     }
 
-    const sourceLabel = actor.source === PaymentConfirmationSource.ZALO_ADMIN_BOT ? 'Zalo Bot' : 'Admin CMS';
+    const sourceLabel = SOURCE_LABELS[actor.source];
     try {
       await this.versionModel.create({
         orderId: updated._id,

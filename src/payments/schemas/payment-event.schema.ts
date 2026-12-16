@@ -22,6 +22,8 @@ export enum PaymentEventResult {
   NOT_BANK_TRANSFER = 'NOT_BANK_TRANSFER',
   INELIGIBLE = 'INELIGIBLE',
   AMOUNT_CHANGED = 'AMOUNT_CHANGED',
+  /** Webhook: the amount received isn't the order total (both are in errorReason). */
+  AMOUNT_MISMATCH = 'AMOUNT_MISMATCH',
   CONFLICT = 'CONFLICT',
   INVALID_COMMAND = 'INVALID_COMMAND',
   EXPIRED_COMMAND = 'EXPIRED_COMMAND',
@@ -32,9 +34,9 @@ export enum PaymentEventResult {
 }
 
 /**
- * Audit trail of payment confirmations by authorized admins (Admin CMS + Zalo Bot), one row per
- * attempt. Doubles as the Zalo webhook idempotency record: a re-delivered message hits the unique
- * `dedupKey` and is dropped before anything is looked up or replied to. Unauthorized senders are
+ * Audit trail of payment confirmations by authorized admins (Admin CMS + Zalo Bot) and the payment
+ * webhook, one row per attempt. Doubles as the Zalo webhook idempotency record: a re-delivered
+ * message hits the unique `dedupKey` and is dropped before anything is looked up or replied to. Unauthorized senders are
  * NOT recorded here (anyone can message the bot) — they only produce a masked log line.
  */
 @Schema({ timestamps: true, collection: 'payment_events' })
@@ -49,7 +51,7 @@ export class PaymentEvent {
   /** What identified the order: the payment reference, or the code the admin typed. */
   @Prop() orderCode?: string;
 
-  /** Staff id (CMS) or "zalo:<user id>" (Bot). */
+  /** Staff id (CMS), "zalo:<user id>" (Bot) or "webhook:payment". */
   @Prop({ required: true }) actorId: string;
   @Prop() actorName?: string;
   @Prop() senderZaloId?: string;

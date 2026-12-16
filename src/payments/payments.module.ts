@@ -7,10 +7,11 @@ import { PaymentEvent, PaymentEventSchema } from './schemas/payment-event.schema
 import { BankTransferConfigService } from './bank-transfer.config';
 import { BankTransferService } from './bank-transfer.service';
 import { PaymentConfirmationService } from './payment-confirmation.service';
+import { PaymentWebhookController } from './payment-webhook.controller';
 import { PaymentsController } from './payments.controller';
 
-/** VietQR bank transfer + manual payment confirmation (docs/VIETQR_PAYMENT.md). Depends on no
- * other feature module, so OrdersModule (customer/CMS endpoints) and ZaloBotModule (admin bot
+/** VietQR bank transfer + payment confirmation: by hand or by webhook (docs/VIETQR_PAYMENT.md).
+ * Depends on no other feature module, so OrdersModule (customer/CMS endpoints) and ZaloBotModule (admin bot
  * command) can both import it without a cycle. */
 @Module({
   imports: [
@@ -21,7 +22,7 @@ import { PaymentsController } from './payments.controller';
     ]),
     AuditModule,
   ],
-  controllers: [PaymentsController],
+  controllers: [PaymentsController, PaymentWebhookController],
   providers: [BankTransferConfigService, BankTransferService, PaymentConfirmationService],
   exports: [BankTransferConfigService, BankTransferService, PaymentConfirmationService],
 })
