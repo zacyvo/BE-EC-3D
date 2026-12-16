@@ -348,6 +348,11 @@ export class ProductsService {
     return this.withVariantDefaults(product);
   }
 
+  /** Admin view of several products at once (inactive included); unknown/deleted ids are just absent. */
+  async findManyByIds(ids: Types.ObjectId[]): Promise<ProductDocument[]> {
+    return ids.length ? this.productModel.find({ _id: { $in: ids } }).exec() : [];
+  }
+
   async update(
     id: string,
     dto: UpdateProductDto,

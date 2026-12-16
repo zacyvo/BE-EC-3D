@@ -67,26 +67,34 @@ export class ShopeeSyncService {
 
   // ── Config ──────────────────────────────────────────────────────────────────
 
-  /** Writes per-variant prices (giá theo phân loại) from the mirror onto every linked catalog
-   * product — for products published before Product.variants existed. Later syncs keep them
-   * current through publishProduct(). */
-  async backfillVariantPrices(adminId: string) {
-    const shopId = this.configService.get().shopId;
+  /** Compares the mirror's per-variant prices (giá theo phân loại) with the linked catalog
+   * products — all of them, or only the given Shopee ids. Read-only. */
+  private async planVariantPrices(shopId: string, externalProductIds?: string[]) {
     const products = await this.productModel
       .find({
         channel: MarketplaceChannel.SHOPEE,
         shopId,
         internalProductId: { $ne: null },
         'tierVariations.0': { $exists: true },
+        ...(externalProductIds ? { externalProductId: { $in: externalProductIds } } : {}),
       })
+      .lean()
       .exec();
     const variants = products.length
-      ? await this.variantModel.find({ marketplaceProductId: { $in: products.map((p) => p._id) } }).exec()
+      ? await this.variantModel.find({ marketplaceProductId: { $in: products.map((p) => p._id) }, isActive: true }).lean().exec()
       : [];
-    const result = await this.catalogPublishService.backfillVariantPrices(
+    const plans = await this.catalogPublishService.planVariantPriceUpdates(
       products.map((p) => ({ marketplaceProduct: p, variants: variants.filter((v) => v.marketplaceProductId.equals(p._id)) })),
-      adminId,
     );
+    return { candidates: products.length, plans };
+  }
+
+  /** Applies the already-synced variant prices to every linked catalog product without running a
+   * sync. Every sync does the same for the products it covers (see commit()). */
+  async backfillVariantPrices(adminId: string) {
+    const { candidates, plans } = await this.planVariantPrices(this.configService.get().shopId);
+    const applied = await this.catalogPublishService.applyVariantPrices(plans, adminId);
+    const result = { ...applied, skipped: candidates - plans.length };
     await this.auditService.log({
       actorId: adminId,
       actorType: 'staff',
@@ -94,7 +102,7 @@ export class ShopeeSyncService {
       module: SHOPEE_SYNC_AUDIT_MODULE,
       afterData: { ...result, failed: result.failed.length ? result.failed : undefined },
     });
-    return { candidates: products.length, ...result };
+    return { candidates, ...result };
   }
 
   getConfig() {
@@ -523,6 +531,12 @@ export class ShopeeSyncService {
       this.imageModel.find({ marketplaceProductId: { $in: changedProductIds }, isActive: true }).lean().exec(),
     ]);
 
+    // UNCHANGED products are not re-published, but their variant prices are still brought in line
+    // with Shopee on commit — show exactly what will be written.
+    const unchangedExternalIds = items.filter((i) => i.status === ShopeeSyncItemStatus.UNCHANGED).map((i) => i.externalProductId);
+    const { plans: variantPricePlans } = await this.planVariantPrices(session.shopId, unchangedExternalIds);
+    const variantPriceChanges = new Map(variantPricePlans.map((p) => [p.externalProductId, p.changes]));
+
     const productEntries = items.map((item) => {
       const base = { externalProductId: item.externalProductId, changeType: item.status as string };
       if (item.status === ShopeeSyncItemStatus.FAILED) {
@@ -530,7 +544,11 @@ export class ShopeeSyncService {
       }
       if (item.status === ShopeeSyncItemStatus.UNCHANGED) {
         const existing = existingByExternalId.get(item.externalProductId);
-        return { ...base, name: existing?.name ?? item.externalProductId };
+        return {
+          ...base,
+          name: existing?.name ?? item.externalProductId,
+          variantPriceChanges: variantPriceChanges.get(item.externalProductId) ?? [],
+        };
       }
       if (item.status === ShopeeSyncItemStatus.NEW) {
         const payload = item.productPayload as unknown as MarketplaceProductUploadDto | null;
@@ -634,6 +652,7 @@ export class ShopeeSyncService {
 
     const mongoSession = await this.connection.startSession();
     const publishableExternalIds: string[] = [];
+    const unchangedExternalIds: string[] = [];
     // Detail-fetch failures (Shopee call itself failed/schema mismatch) — distinct from
     // catalog-publish failures below. Previously only counted (`session.failedCount`),
     // never surfaced anywhere the admin could actually read the reason.
@@ -658,6 +677,7 @@ export class ShopeeSyncService {
               .session(mongoSession)
               .exec();
           } else if (item.status === ShopeeSyncItemStatus.UNCHANGED) {
+            unchangedExternalIds.push(item.externalProductId);
             await this.productModel
               .updateOne(
                 { channel: MarketplaceChannel.SHOPEE, shopId: session.shopId, externalProductId: item.externalProductId },
@@ -732,6 +752,13 @@ export class ShopeeSyncService {
       }
     }
 
+    // publishProduct() above already wrote variant prices for NEW/CHANGED products; do the same for
+    // the UNCHANGED ones (e.g. first published before per-variant prices existed).
+    const { plans: variantPricePlans } = await this.planVariantPrices(session.shopId, unchangedExternalIds);
+    const variantPrices = await this.catalogPublishService.applyVariantPrices(variantPricePlans, adminId);
+    publishFailedCount += variantPrices.failed.length;
+    publishErrors.push(...variantPrices.failed.map((f) => ({ ...f, error: `Giá phân loại: ${f.error}` })));
+
     await this.auditService.log({
       actorId: adminId,
       actorType: 'staff',
@@ -746,6 +773,7 @@ export class ShopeeSyncService {
         failedCount: session.failedCount,
         publishedCount,
         publishFailedCount,
+        variantPriceUpdatedCount: variantPrices.updated,
         // Previously only counts were logged — the actual reason was discarded, leaving
         // admins with no way to see WHY something failed from the Audit Logs page.
         detailFailures: detailFailures.length > 0 ? detailFailures : undefined,
@@ -760,6 +788,7 @@ export class ShopeeSyncService {
       publishedCount,
       publishFailedCount,
       publishErrors,
+      variantPriceUpdatedCount: variantPrices.updated,
       newCount: session.newCount,
       changedCount: session.changedCount,
       unchangedCount: session.unchangedCount,

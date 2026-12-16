@@ -65,7 +65,11 @@ function build() {
   const client = new ShopeeOpenApiClient(apiConfig);
   const auth = new ShopeeOpenApiAuthService(models.cred, models.state, apiConfig, syncConfig, client, audit);
   const api = new ShopeeOpenApiService(client, auth, apiConfig);
-  const publish = { publishProduct: jest.fn(async (p: { externalProductId: string }) => ({ action: 'created', externalProductId: p.externalProductId })) };
+  const publish = {
+    publishProduct: jest.fn(async (p: { externalProductId: string }) => ({ action: 'created', externalProductId: p.externalProductId })),
+    planVariantPriceUpdates: jest.fn(async () => []),
+    applyVariantPrices: jest.fn(async () => ({ updated: 0, failed: [] })),
+  };
   const sync = new ShopeeSyncService(
     models.session, models.item, models.product, models.variant, models.image, conn, syncConfig, audit, publish as never,
   );

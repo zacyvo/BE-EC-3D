@@ -12,8 +12,9 @@ import {
 } from '../products/dto/product.dto';
 import { SocialPlatform } from '../products/schemas/product.schema';
 import { Category, CategoryDocument } from '../categories/schemas/category.schema';
-import { MarketplaceProductDocument } from './schemas/marketplace-product.schema';
-import { MarketplaceVariantDocument } from './schemas/marketplace-variant.schema';
+import { findVariantPrice, sanitizeVariantPrices } from '../products/product-variant-price.util';
+import { MarketplaceProduct, MarketplaceProductDocument } from './schemas/marketplace-product.schema';
+import { MarketplaceVariant, MarketplaceVariantDocument } from './schemas/marketplace-variant.schema';
 import { MarketplaceImageType, MarketplaceProductImageDocument } from './schemas/marketplace-product-image.schema';
 import { ShopeeSyncConfigService } from './shopee-sync.config';
 
@@ -25,6 +26,27 @@ export interface PublishResult {
   action: 'created' | 'updated' | 'skipped';
   internalProductId?: string;
   error?: string;
+}
+
+export interface VariantPriceChange {
+  /** "Đỏ / 20cm" */
+  label: string;
+  /** null = the combination had no price of its own (sold at the product price). */
+  oldPrice: number | null;
+  newPrice: number;
+}
+
+export interface VariantPricePlan {
+  externalProductId: string;
+  internalProductId: string;
+  variants: ProductVariantPriceDto[];
+  changes: VariantPriceChange[];
+}
+
+/** One mirror product with its variants — hydrated documents or lean rows. */
+export interface VariantPriceSource {
+  marketplaceProduct: Pick<MarketplaceProduct, 'externalProductId' | 'internalProductId' | 'tierVariations'>;
+  variants: Pick<MarketplaceVariant, 'tierIndexes' | 'effectivePrice' | 'sku' | 'isDefault' | 'isActive'>[];
 }
 
 /** Pure mapping: Shopee's tier dimensions → Luxe Glow's simple colors/sizes.
@@ -78,6 +100,31 @@ export function buildVariantPrices(
     });
   }
   return out;
+}
+
+/** Puts Shopee's variant prices onto a catalog product's current `variants`. Only options the
+ * catalog offers are touched; entries Shopee doesn't know (an option the admin added or renamed)
+ * are kept. `changes` is empty when every price already matches. */
+export function mergeVariantPrices(
+  product: { colors?: { name: string }[]; sizes?: string[]; variants?: ProductVariantPriceDto[] },
+  shopeePrices: ProductVariantPriceDto[],
+): { variants: ProductVariantPriceDto[]; changes: VariantPriceChange[] } {
+  const current = product.variants ?? [];
+  const incoming = sanitizeVariantPrices(shopeePrices, (product.colors ?? []).map((c) => c.name), product.sizes ?? []);
+  const changes: VariantPriceChange[] = [];
+  for (const v of incoming) {
+    const existing = findVariantPrice(current, v.color, v.size);
+    if (!v.sku && existing?.sku) v.sku = existing.sku;
+    const oldPrice = existing?.sellingPrice ?? null;
+    if (oldPrice !== v.sellingPrice) {
+      changes.push({ label: [v.color, v.size].filter(Boolean).join(' / '), oldPrice, newPrice: v.sellingPrice });
+    }
+  }
+  const toDto = ({ color, size, sellingPrice, sku }: ProductVariantPriceDto): ProductVariantPriceDto => ({ color, size, sellingPrice, sku });
+  return {
+    variants: [...incoming.map(toDto), ...current.filter((v) => !findVariantPrice(incoming, v.color, v.size)).map(toDto)],
+    changes,
+  };
 }
 
 /** Builds the Shopee entry for `Product.socials` — real Shopee URL format confirmed
@@ -245,35 +292,51 @@ export class ShopeeCatalogPublishService {
   }
 
   /**
-   * One-off backfill for products published before per-variant prices existed: writes ONLY
-   * `variants` (from the already-synced mirror) onto each linked catalog product — name,
-   * images, description, base price… stay untouched, so admin edits since the last sync
-   * survive. Products whose mirror has no variation tiers are skipped. Idempotent.
+   * Which catalog products carry variant prices that differ from the Shopee mirror. Used for
+   * products a sync leaves alone (UNCHANGED → publishProduct() never runs) and for the backfill
+   * button. Products without variation tiers, not linked, or deleted from the catalog are skipped.
    */
-  async backfillVariantPrices(
-    items: { marketplaceProduct: MarketplaceProductDocument; variants: MarketplaceVariantDocument[] }[],
-    staffId: string,
-  ): Promise<{ updated: number; skipped: number; failed: { externalProductId: string; error: string }[] }> {
-    let updated = 0;
-    let skipped = 0;
-    const failed: { externalProductId: string; error: string }[] = [];
-    for (const { marketplaceProduct, variants } of items) {
-      const externalProductId = marketplaceProduct.externalProductId;
-      if (!marketplaceProduct.internalProductId) { skipped += 1; continue; }
-      const variantPrices = buildVariantPrices(
-        marketplaceProduct.tierVariations,
+  async planVariantPriceUpdates(items: VariantPriceSource[]): Promise<VariantPricePlan[]> {
+    const linked = items.filter((i) => i.marketplaceProduct.internalProductId);
+    const catalog = await this.productsService.findManyByIds(linked.map((i) => i.marketplaceProduct.internalProductId!));
+    const catalogById = new Map(catalog.map((p) => [p._id.toString(), p]));
+    const plans: VariantPricePlan[] = [];
+    for (const { marketplaceProduct, variants } of linked) {
+      const product = catalogById.get(marketplaceProduct.internalProductId!.toString());
+      if (!product) continue;
+      const shopeePrices = buildVariantPrices(
+        marketplaceProduct.tierVariations ?? [],
         variants.filter((v) => v.isActive),
       );
-      if (variantPrices.length === 0) { skipped += 1; continue; }
+      const merged = mergeVariantPrices(product, shopeePrices);
+      if (merged.changes.length === 0) continue;
+      plans.push({
+        externalProductId: marketplaceProduct.externalProductId,
+        internalProductId: product._id.toString(),
+        ...merged,
+      });
+    }
+    return plans;
+  }
+
+  /** Writes ONLY `variants` for each plan — name, images, base price… stay untouched, so admin
+   * edits survive. Best-effort: one failing product never blocks the others. */
+  async applyVariantPrices(
+    plans: VariantPricePlan[],
+    staffId: string,
+  ): Promise<{ updated: number; failed: { externalProductId: string; error: string }[] }> {
+    let updated = 0;
+    const failed: { externalProductId: string; error: string }[] = [];
+    for (const { externalProductId, internalProductId, variants } of plans) {
       try {
-        await this.productsService.update(marketplaceProduct.internalProductId.toString(), { variants: variantPrices }, staffId);
+        await this.productsService.update(internalProductId, { variants }, staffId);
         updated += 1;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Lỗi không xác định';
-        this.logger.error(`Backfill giá phân loại thất bại cho ${externalProductId}: ${message}`);
+        this.logger.error(`Cập nhật giá phân loại thất bại cho ${externalProductId}: ${message}`);
         failed.push({ externalProductId, error: message });
       }
     }
-    return { updated, skipped, failed };
+    return { updated, failed };
   }
 }
