@@ -224,10 +224,16 @@ export class UpdateContractStatusDto {
   @IsEnum(ContractStatus)
   status: ContractStatus;
 
+  /** Lý do hủy (CLOSED) / lý do force hoàn tất (bắt buộc khi force) */
   @IsOptional()
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  /** Admin Force Success — hoàn tất (SUCCESS) dù Bên A / Bên B chưa ký; được ghi lại trên hợp đồng */
+  @IsOptional()
+  @IsBoolean()
+  force?: boolean;
 }
 
 export class RevealCodeDto {

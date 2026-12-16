@@ -70,6 +70,19 @@ export class ContractStatusHistory {
 
 export const ContractStatusHistorySchema = SchemaFactory.createForClass(ContractStatusHistory);
 
+/** Dấu vết "Admin Force Success" — admin hoàn tất hợp đồng khi còn thiếu chữ ký Bên A / Bên B */
+@Schema({ _id: false })
+export class ContractForceSuccess {
+  @Prop({ required: true }) at: Date;
+  @Prop({ required: true }) byId: string;
+  @Prop({ trim: true, default: '' }) byName: string;
+  @Prop({ required: true, trim: true }) reason: string;
+  /** Các chữ ký còn thiếu tại thời điểm force, VD: ["Bên A", "Phụ lục 01 – Bên B"] */
+  @Prop({ type: [String], default: [] }) missingSignatures: string[];
+}
+
+export const ContractForceSuccessSchema = SchemaFactory.createForClass(ContractForceSuccess);
+
 @Schema({ _id: false })
 export class PaymentInstallment {
   /** % giá trị hợp đồng của đợt này */
@@ -400,6 +413,10 @@ export class Contract {
   @Prop() successAt?: Date;
   @Prop() closedAt?: Date;
 
+  /** Chỉ có khi admin force hoàn tất (thiếu chữ ký) — nội bộ, không trả về phía khách */
+  @Prop({ type: ContractForceSuccessSchema })
+  forceSuccess?: ContractForceSuccess;
+
   /** Bản ghi doanh thu tự tạo khi chuyển SUCCESS */
   @Prop({ type: Types.ObjectId, ref: 'ExternalRevenue' })
   revenueEntryId?: Types.ObjectId;
@@ -430,7 +447,7 @@ export class Contract {
 
   /**
    * Hai bên đã ký ngoài hệ thống (ký tay / bản scan đã ký) — cho phép chuyển SUCCESS mà không cần
-   * chữ ký số Bên B trên hệ thống. Chỉ áp dụng cho hợp đồng import.
+   * chữ ký của hai bên trên hệ thống. Chỉ áp dụng cho hợp đồng import.
    */
   @Prop({ default: false })
   offlineSigned: boolean;

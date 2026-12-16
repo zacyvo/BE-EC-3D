@@ -53,13 +53,14 @@ function build() {
   const inspect = {
     inspect: jest.fn(async () => ({ pageCount: 3, hasTextLayer: true, sha256: 'abc123' })),
   };
+  const staff = { findById: jest.fn(async () => ({ name: 'Admin Trúc', email: 'admin@luxe-glow.vn' })) };
   const config = { get: (_k: string, d?: string) => d } as unknown as ConfigService;
   const service = new ContractsService(
     ContractModel,
     {} as never, // productModel — HĐ import không dùng sản phẩm
     RevenueModel,
     users as never,
-    {} as never,
+    staff as never,
     audit as never,
     {} as never,
     config,
@@ -199,14 +200,69 @@ describe('vòng đời hợp đồng import', () => {
     expect(revenue).toMatchObject({ revenue: 15_000_000, cost: 6_000_000 });
   });
 
-  it('SUCCESS được khi Bên B đã ký số hợp lệ (offlineSigned = false)', async () => {
-    const { service } = build();
+  it('SUCCESS bình thường khi cả hai bên đã ký; force thừa không bị ghi là Admin Force Success', async () => {
+    const { service, audit } = build();
     const c = await service.importContract(dto(), file(), staffId);
     const id = c._id.toString();
+    const final = await service.changeStatus(id, { status: ContractStatus.FINAL }, staffId);
+    expect(final.missingSignatures).toEqual(['Bên A', 'Bên B']);
+    await ContractModel.updateOne(
+      { _id: id },
+      { 'partyBSignature.status': PartySignatureStatus.VERIFIED, 'partyASignature.status': PartySignatureStatus.VERIFIED },
+    );
+    expect((await ContractModel.findById(id).then((d) => service.toAdminResponse(d!))).missingSignatures).toEqual([]);
+
+    const done = await service.changeStatus(id, { status: ContractStatus.SUCCESS, force: true }, staffId);
+    expect(done.status).toBe(ContractStatus.SUCCESS);
+    expect(done.forceSuccess).toBeUndefined();
+    expect(audit.log).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'CONTRACT_STATUS_SUCCESS' }));
+    expect((await RevenueModel.findById(done.revenueEntryId).lean())!.note).not.toContain('Force');
+  });
+
+  it('Admin Force Success khi Bên A / Bên B chưa ký: cần force + lý do, ghi dấu vết mọi nơi, khách không thấy', async () => {
+    const { service, audit } = build();
+    const c = await service.importContract(dto(), file(), staffId);
+    const id = c._id.toString();
+
+    // Chưa chốt bản chính thức thì force cũng không được
+    await expect(
+      service.changeStatus(id, { status: ContractStatus.SUCCESS, force: true, note: 'x' }, staffId),
+    ).rejects.toThrow('Không thể chuyển trạng thái');
     await service.changeStatus(id, { status: ContractStatus.FINAL }, staffId);
     await ContractModel.updateOne({ _id: id }, { 'partyBSignature.status': PartySignatureStatus.VERIFIED });
-    const done = await service.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId);
+
+    await expect(service.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId)).rejects.toThrow('Chưa đủ chữ ký (Bên A)');
+    await expect(
+      service.changeStatus(id, { status: ContractStatus.SUCCESS, force: true, note: '  ' }, staffId),
+    ).rejects.toThrow('lý do');
+    expect(await RevenueModel.countDocuments()).toBe(0);
+
+    const done = await service.changeStatus(
+      id,
+      { status: ContractStatus.SUCCESS, force: true, note: 'Khách đã chuyển khoản đủ' },
+      staffId,
+    );
     expect(done.status).toBe(ContractStatus.SUCCESS);
+    const saved = (await ContractModel.findById(id).exec())!;
+    expect(saved.toObject().forceSuccess).toMatchObject({
+      byId: staffId,
+      byName: 'Admin Trúc',
+      reason: 'Khách đã chuyển khoản đủ',
+      missingSignatures: ['Bên A'],
+    });
+    expect(saved.statusHistory[saved.statusHistory.length - 1].note).toBe(
+      'Admin Force Success — chưa ký: Bên A. Lý do: Khách đã chuyển khoản đủ',
+    );
+    expect((await RevenueModel.findById(done.revenueEntryId).lean())!.note).toBe(`Hợp đồng ${c.contractNo} — Admin Force Success`);
+    expect(audit.log).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'CONTRACT_FORCE_SUCCESS',
+        actorId: staffId,
+        afterData: expect.objectContaining({ missingSignatures: ['Bên A'] }),
+      }),
+    );
+    const publicView = service.toPublicView(saved);
+    expect(JSON.stringify(publicView)).not.toMatch(/Force Success|forceSuccess|missingSignatures|chuyển khoản đủ/);
   });
 
   it('không ký Bên B khi còn DRAFT (file còn thay được)', async () => {

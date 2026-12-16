@@ -471,6 +471,8 @@ export class ContractsService {
     return {
       ...c,
       publicUrl: this.publicUrl(c.accessToken),
+      // Chữ ký còn thiếu để hoàn tất — FE dựa vào đây để hiện "Hoàn tất" hay "Force hoàn tất"
+      missingSignatures: c.status === ContractStatus.FINAL ? this.missingSignatures(c) : [],
       addendaAmount: c.addendaAmount ?? 0,
       grandTotalAmount: c.totalAmount + (c.addendaAmount ?? 0),
     };
@@ -904,21 +906,30 @@ export class ContractsService {
     if (imported && to === ContractStatus.FINAL && !contract.unsignedPdfUrl) {
       throw new BadRequestException('Hợp đồng import chưa có file PDF');
     }
-    const signedOffline = imported && contract.offlineSigned;
-    if (to === ContractStatus.SUCCESS) this.assertAddendaReadyForSuccess(contract);
-    if (
-      to === ContractStatus.SUCCESS &&
-      !signedOffline &&
-      contract.partyBSignature?.status !== PartySignatureStatus.VERIFIED
-    ) {
+    if (to === ContractStatus.SUCCESS) this.assertNoDraftAddenda(contract);
+    const missingSignatures = to === ContractStatus.SUCCESS ? this.missingSignatures(contract) : [];
+    const forced = missingSignatures.length > 0;
+    const reason = dto.note?.trim() ?? '';
+    if (forced && !dto.force) {
       throw new BadRequestException(
-        imported
-          ? 'Hợp đồng cần được Bên B ký số (đã xác thực), hoặc xác nhận "Đã ký ngoài hệ thống", trước khi chuyển sang Hoàn tất'
-          : 'Hợp đồng cần được Bên B ký số (đã xác thực) trước khi chuyển sang Hoàn tất',
+        `Chưa đủ chữ ký (${missingSignatures.join(', ')}) — vui lòng ký` +
+          (imported ? ', xác nhận "Đã ký ngoài hệ thống"' : '') +
+          ' hoặc dùng "Force hoàn tất"',
       );
     }
+    if (forced && !reason) throw new BadRequestException('Vui lòng nhập lý do force hoàn tất hợp đồng');
 
     const now = new Date();
+    if (forced) {
+      const staff = await this.staffService.findById(staffId);
+      contract.forceSuccess = {
+        at: now,
+        byId: staffId,
+        byName: staff?.name || staff?.email || '',
+        reason,
+        missingSignatures,
+      };
+    }
     contract.status = to;
 
     switch (to) {
@@ -957,9 +968,9 @@ export class ContractsService {
           const entry = await this.externalRevenueModel.create({
             source: ExternalSource.CONTRACT,
             note:
-              finalAddenda.length > 0
-                ? `Hợp đồng ${contract.contractNo} (gồm ${finalAddenda.length} phụ lục)`
-                : `Hợp đồng ${contract.contractNo}`,
+              `Hợp đồng ${contract.contractNo}` +
+              (finalAddenda.length > 0 ? ` (gồm ${finalAddenda.length} phụ lục)` : '') +
+              (forced ? ' — Admin Force Success' : ''),
             month: now.getMonth() + 1,
             year: now.getFullYear(),
             revenue: contract.totalAmount + addendaAmount,
@@ -983,7 +994,9 @@ export class ContractsService {
       at: now,
       byType: 'staff',
       byId: staffId,
-      note: dto.note ?? '',
+      note: forced
+        ? `Admin Force Success — chưa ký: ${missingSignatures.join(', ')}. Lý do: ${reason}`
+        : dto.note ?? '',
     } as any);
 
     await contract.save();
@@ -991,36 +1004,44 @@ export class ContractsService {
     await this.auditService.log({
       actorId: staffId,
       actorType: 'staff',
-      action: `CONTRACT_STATUS_${to}`,
+      action: forced ? 'CONTRACT_FORCE_SUCCESS' : `CONTRACT_STATUS_${to}`,
       module: 'contracts',
       targetId: id,
       beforeData: { status: from },
-      afterData: { status: to, note: dto.note },
+      afterData: { status: to, note: dto.note, ...(forced ? { missingSignatures } : {}) },
     });
 
     return this.toAdminResponse(contract);
   }
 
   /**
-   * Hoàn tất hợp đồng: phụ lục bản nháp phải được chốt hoặc xoá, phụ lục đã chốt phải có chữ ký
-   * số Bên B hợp lệ (cùng quy tắc với hợp đồng) — tránh ghi nhận doanh thu thiếu / thừa.
+   * Phụ lục bản nháp phải được chốt hoặc xoá trước khi hoàn tất — nội dung / giá trị chưa rõ nên
+   * force cũng không bỏ qua được (tránh ghi nhận doanh thu thiếu / thừa).
    */
-  private assertAddendaReadyForSuccess(contract: ContractDocument): void {
-    const addenda = contract.addenda ?? [];
-    const drafts = addenda.filter((a) => a.status === AddendumStatus.DRAFT);
+  private assertNoDraftAddenda(contract: ContractDocument): void {
+    const drafts = (contract.addenda ?? []).filter((a) => a.status === AddendumStatus.DRAFT);
     if (drafts.length > 0) {
       const nos = drafts.map((a) => String(a.addendumNo).padStart(2, '0')).join(', ');
       throw new BadRequestException(`Còn phụ lục bản nháp (số ${nos}) — vui lòng chốt hoặc xoá trước khi Hoàn tất`);
     }
-    const unsigned = addenda.filter(
-      (a) => a.status === AddendumStatus.FINAL && a.partyBSignature?.status !== PartySignatureStatus.VERIFIED,
-    );
-    if (unsigned.length > 0) {
-      const nos = unsigned.map((a) => String(a.addendumNo).padStart(2, '0')).join(', ');
-      throw new BadRequestException(
-        `Phụ lục số ${nos} chưa được Bên B ký số (đã xác thực) — vui lòng ký hoặc hủy phụ lục trước khi Hoàn tất`,
-      );
+  }
+
+  /**
+   * Chữ ký còn thiếu của hợp đồng và các phụ lục đã chốt (VD: "Bên A", "Phụ lục 01 – Bên B"). Còn
+   * thiếu thì chỉ hoàn tất được bằng Admin Force Success. HĐ import đã xác nhận ký ngoài hệ thống
+   * coi như đủ chữ ký phần hợp đồng gốc.
+   */
+  private missingSignatures(contract: Pick<Contract, 'source' | 'offlineSigned' | 'partyASignature' | 'partyBSignature' | 'addenda'>): string[] {
+    const missing: string[] = [];
+    const check = (doc: Pick<Contract, 'partyASignature' | 'partyBSignature'>, prefix: string) => {
+      if (doc.partyASignature?.status !== PartySignatureStatus.VERIFIED) missing.push(`${prefix}Bên A`);
+      if (doc.partyBSignature?.status !== PartySignatureStatus.VERIFIED) missing.push(`${prefix}Bên B`);
+    };
+    if (!(contract.source === ContractSource.IMPORTED && contract.offlineSigned)) check(contract, '');
+    for (const a of contract.addenda ?? []) {
+      if (a.status === AddendumStatus.FINAL) check(a, `Phụ lục ${String(a.addendumNo).padStart(2, '0')} – `);
     }
+    return missing;
   }
 
   async remove(id: string, staffId: string): Promise<void> {

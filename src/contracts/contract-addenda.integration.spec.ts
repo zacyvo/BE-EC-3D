@@ -58,7 +58,7 @@ function build() {
   };
   const revenueModel = { create: jest.fn(async (doc: object) => ({ _id: new Types.ObjectId(), ...doc })) };
   const config = { get: (_k: string, d?: string) => d } as unknown as ConfigService;
-  const staff = { verifyPassword: jest.fn(async () => true) };
+  const staff = { verifyPassword: jest.fn(async () => true), findById: jest.fn(async () => ({ name: 'Admin' })) };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const pdf = new PdfGenerationService();
   const verify = new PadesVerifyService();
@@ -121,6 +121,7 @@ async function seed(patch: Record<string, unknown> = {}) {
     bankName: 'VPBANK',
     bankAccountHolder: 'HO KINH DOANH LUXE GLOW',
     partyBSignature: { status: PartySignatureStatus.VERIFIED },
+    partyASignature: { status: PartySignatureStatus.VERIFIED },
     ...patch,
   });
 }
@@ -325,7 +326,7 @@ describe('ký số phụ lục', () => {
 });
 
 describe('hoàn tất hợp đồng có phụ lục', () => {
-  it('chặn khi còn bản nháp hoặc phụ lục chưa có chữ ký Bên B; doanh thu gồm phụ lục', async () => {
+  it('chặn khi còn bản nháp hoặc phụ lục chưa đủ chữ ký; doanh thu gồm phụ lục', async () => {
     const { addenda, contracts, revenueModel } = build();
     const c = await seed();
     const id = c._id.toString();
@@ -334,7 +335,9 @@ describe('hoàn tất hợp đồng có phụ lục', () => {
 
     await expect(contracts.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId)).rejects.toThrow(/bản nháp/);
     await addenda.finalize(id, aid, staffId);
-    await expect(contracts.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId)).rejects.toThrow(/chưa được Bên B ký/);
+    await expect(contracts.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId)).rejects.toThrow(
+      'Chưa đủ chữ ký (Phụ lục 01 – Bên A, Phụ lục 01 – Bên B)',
+    );
 
     // Phụ lục bị hủy không chặn và không tính doanh thu
     const r2 = await addenda.create(id, { items: [{ productName: 'Hộp quà', quantity: 1, unitPrice: 90_000 }] }, staffId);
@@ -342,6 +345,13 @@ describe('hoàn tất hợp đồng có phụ lục', () => {
     await addenda.cancel(id, r2.addenda[1]._id.toString(), { reason: 'Không làm nữa' }, staffId);
 
     await addenda.signPartyBInSystem(id, aid, signDto, p12, staffId);
+    await expect(contracts.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId)).rejects.toThrow(
+      'Chưa đủ chữ ký (Phụ lục 01 – Bên A)',
+    );
+    await ContractModel.updateOne(
+      { _id: c._id, 'addenda._id': r1.addenda[0]._id },
+      { 'addenda.$.partyASignature.status': PartySignatureStatus.VERIFIED },
+    );
     const res = await contracts.changeStatus(id, { status: ContractStatus.SUCCESS }, staffId);
     expect(res.status).toBe(ContractStatus.SUCCESS);
     expect(revenueModel.create).toHaveBeenCalledWith(
@@ -352,5 +362,20 @@ describe('hoàn tất hợp đồng có phụ lục', () => {
       }),
     );
     await expect(addenda.create(id, addendumDto, staffId)).rejects.toThrow(/đã hoàn tất/);
+  });
+
+  it('force bỏ qua chữ ký phụ lục còn thiếu nhưng không bỏ qua phụ lục bản nháp', async () => {
+    const { addenda, contracts, revenueModel } = build();
+    const c = await seed({ partyASignature: undefined });
+    const id = c._id.toString();
+    const force = { status: ContractStatus.SUCCESS, force: true, note: 'Ký giấy sau' };
+    const r1 = await addenda.create(id, addendumDto, staffId);
+
+    await expect(contracts.changeStatus(id, force, staffId)).rejects.toThrow(/bản nháp/);
+    await addenda.finalize(id, r1.addenda[0]._id.toString(), staffId);
+    const res = await contracts.changeStatus(id, force, staffId);
+    expect(res.status).toBe(ContractStatus.SUCCESS);
+    expect(res.forceSuccess?.missingSignatures).toEqual(['Bên A', 'Phụ lục 01 – Bên A', 'Phụ lục 01 – Bên B']);
+    expect(revenueModel.create).toHaveBeenCalledWith(expect.objectContaining({ revenue: 1_300_000 }));
   });
 });

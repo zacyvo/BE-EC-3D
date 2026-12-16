@@ -12,6 +12,18 @@ Biến môi trường (tuỳ chọn, để trống nếu dùng USB token): `CONT
 - **Xuất PDF đã ký số** — nút ở header trang và trên card; trả bản mới nhất: Bên A ký PKI (chồng lên) > Bên B.
 - Luồng cũ **USB token** (tải PDF → ký ngoài → upload) giữ nguyên — USB token không xuất được khoá ra file `.p12`.
 
+## Hoàn tất hợp đồng khi thiếu chữ ký — Admin Force Success (2026-12-16)
+
+- Chuyển FINAL → SUCCESS bình thường cần **cả Bên A và Bên B** đã ký (hợp đồng + mọi phụ lục FINAL). HĐ import bật "Đã ký ngoài hệ thống" coi như đủ chữ ký phần hợp đồng gốc.
+  Trước đây thiếu Bên A vẫn hoàn tất được mà không lưu dấu vết.
+- Thiếu chữ ký → nút đổi thành **Force hoàn tất (Success)** (SUPER_ADMIN, ADMIN), bắt buộc nhập lý do:
+  `PATCH /admin/contracts/:id/status` `{ status: 'SUCCESS', force: true, note: '<lý do>' }`. Không gửi `force` → 400 kèm danh sách chữ ký thiếu.
+- Ghi lại ở: `Contract.forceSuccess { at, byId, byName, reason, missingSignatures }`, `statusHistory[].note` ("Admin Force Success — chưa ký: …"),
+  audit `CONTRACT_FORCE_SUCCESS`, và ghi chú bản ghi doanh thu. Trang danh sách + chi tiết hiện nhãn "Admin Force Success". Khách không thấy các thông tin này.
+- Đủ chữ ký mà vẫn gửi `force: true` → hoàn tất bình thường, không ghi là force.
+- Hai bên vẫn ký bổ sung được sau khi SUCCESS; dấu vết force giữ nguyên.
+- API admin trả `missingSignatures: string[]` (chỉ khi FINAL) để FE chọn nút.
+
 ## Kỹ thuật
 
 | Thành phần | File |
