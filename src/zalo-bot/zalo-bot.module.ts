@@ -36,6 +36,7 @@ import { ZaloPaymentCommandHandler } from './zalo-payment-command.handler';
     OrderNotificationService,
     ZaloPaymentCommandHandler,
   ],
-  exports: [OrderNotificationService, ZaloBotConfigService],
+  // ZaloBotClient + ZaloOwnerRecipientService: nhắc hạn khai thuế (src/tax).
+  exports: [OrderNotificationService, ZaloBotConfigService, ZaloBotClient, ZaloOwnerRecipientService],
 })
 export class ZaloBotModule {}
