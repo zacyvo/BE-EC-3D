@@ -13,8 +13,10 @@ Backend: `src/tax`. Giao diện: `frontend-admin/src/pages/Tax*.tsx`, `component
 | Nhắc hạn qua Zalo Bot (tuỳ chọn) | |
 | In mẫu, xuất Excel, báo lệch số liệu sau khi nộp | |
 
-Bước nộp không tự động được: cổng thuế không có API công khai và yêu cầu captcha, OTP của người nộp
-thuế. Không lưu mật khẩu cổng thuế, không tìm cách vượt captcha. Chưa xuất file XML của HTKK vì chưa có
+Bước nộp không tự động hoàn toàn được: cổng thuế không có API công khai và yêu cầu captcha, OTP của người nộp
+thuế. Không lưu mật khẩu cổng thuế, không tìm cách vượt captcha. Extension Chrome `extension-tax` (ngoài repo này,
+xem README của nó) điền số liệu lên cổng và đưa mã hồ sơ về trang tờ khai; người nộp thuế vẫn tự đăng nhập,
+kiểm tra, nhập captcha, OTP và bấm nộp. Chưa xuất file XML của HTKK vì chưa có
 cấu trúc XML chính thức để đối chiếu.
 
 ## Quy tắc nghiệp vụ
