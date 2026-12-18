@@ -95,8 +95,8 @@ const BANK_INFO_PRESETS: Record<
     bankAccountHolder: 'HO KINH DOANH LUXE GLOW',
   },
   [PaymentInfoType.INDIVIDUAL]: {
-    bankAccountNumber: '0909064680',
-    bankName: 'VIETINBANK',
+    bankAccountNumber: '1017581786',
+    bankName: 'VIETCOMBANK',
     bankAccountHolder: 'QUACH PHUONG THANH TRUC',
   },
 };
