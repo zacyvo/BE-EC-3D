@@ -149,6 +149,38 @@ describe('PadesSignService', () => {
     expect(verifier.verify(signed)[0].signerCertIssuer).toBe('CA Thử Nghiệm Việt Nam');
   });
 
+  it('PadesVerifyService chấp nhận chữ ký có timestamp (unsigned attribute) — như Acrobat khi bật timestamp server', async () => {
+    const signed = await signer.sign(unsigned, { credentials: partyB, appearance: null });
+    const text = signed.toString('latin1');
+    const m = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)/.exec(text)!;
+    const hexStart = Number(m[2]) + 1;
+    const hexEnd = Number(m[3]) - 1;
+    const hex = text.slice(hexStart, hexEnd).replace(/(00)+$/, '');
+    const cms = forge.asn1.fromDer(forge.util.createBuffer(Buffer.from(hex, 'hex').toString('binary')), {
+      parseAllBytes: false,
+    } as unknown as boolean);
+    const signedData = ((cms.value as forge.asn1.Asn1[])[1].value as forge.asn1.Asn1[])[0].value as forge.asn1.Asn1[];
+    const signerInfo = (signedData[signedData.length - 1].value as forge.asn1.Asn1[])[0];
+
+    // unsignedAttrs [1] { id-aa-timeStampToken (1.2.840.113549.1.9.16.2.14) SET { ContentInfo giả } }
+    const { asn1 } = forge;
+    const fakeToken = asn1.create(asn1.Class.UNIVERSAL, asn1.Type.SEQUENCE, true, [
+      asn1.create(asn1.Class.UNIVERSAL, asn1.Type.OID, false, asn1.oidToDer('1.2.840.113549.1.7.2').getBytes()),
+    ]);
+    const tsAttr = asn1.create(asn1.Class.UNIVERSAL, asn1.Type.SEQUENCE, true, [
+      asn1.create(asn1.Class.UNIVERSAL, asn1.Type.OID, false, asn1.oidToDer('1.2.840.113549.1.9.16.2.14').getBytes()),
+      asn1.create(asn1.Class.UNIVERSAL, asn1.Type.SET, true, [fakeToken]),
+    ]);
+    (signerInfo.value as forge.asn1.Asn1[]).push(asn1.create(asn1.Class.CONTEXT_SPECIFIC, 1, true, [tsAttr]));
+
+    const newHex = Buffer.from(asn1.toDer(cms).getBytes(), 'binary').toString('hex').toUpperCase();
+    const patched = Buffer.from(signed);
+    patched.write(newHex.padEnd(hexEnd - hexStart, '0'), hexStart, 'latin1');
+
+    const [sig] = verifier.verify(patched);
+    expect(sig).toMatchObject({ digestValid: true, signatureValid: true, coversToEndOfFile: true });
+  });
+
   it('báo lỗi rõ ràng khi sai mật khẩu chứng thư', () => {
     const p12 = makeP12('X', 'right');
     expect(() => loadPkcs12(p12, 'wrong')).toThrow(BadRequestException);
