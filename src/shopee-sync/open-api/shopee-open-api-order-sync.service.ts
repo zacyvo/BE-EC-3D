@@ -25,6 +25,7 @@ import type { ShopeeApiOrderStatus, ShopeeEscrowDetailResponse } from './shopee-
 const LOCK_LEASE_MS = 10 * 60 * 1000;
 const MAX_MANUAL_RANGE_DAYS = 90;
 const DEFAULT_MANUAL_RANGE_DAYS = 7;
+export const MAX_ORDER_SNS_PER_RUN = 100;
 
 /**
  * Order sync via Shopee Open Platform v2 — replaces the "Xuất file Excel → tải lên" routine:
@@ -82,7 +83,40 @@ export class ShopeeOpenApiOrderSyncService implements OnModuleInit, OnModuleDest
       await this.auth.releaseOrderSyncLock(false);
       throw err;
     }
-    void this.run(batch, from, to, staffId);
+    void this.run(batch, staffId, () => this.listOrderSns(batch, from, to));
+    return batch;
+  }
+
+  /**
+   * Re-sync exact Shopee orders (Đối soát sàn → "Đồng bộ lại từ Shopee"): same pipeline as a
+   * date-range run, so status and paidAmount are rewritten from Shopee's own detail + escrow.
+   */
+  async startSyncByOrderSns(staffId: string, orderSns: string[], label: string): Promise<ShopeeOrderSyncBatchDocument> {
+    this.assertEnabled();
+    await this.auth.requireConnected();
+    const unique = Array.from(new Set(orderSns.map((s) => s.trim()).filter(Boolean)));
+    if (!unique.length) throw new BadRequestException('Chưa chọn đơn nào');
+    if (unique.length > MAX_ORDER_SNS_PER_RUN) throw new BadRequestException(`Mỗi lần đồng bộ tối đa ${MAX_ORDER_SNS_PER_RUN} đơn`);
+
+    if (!(await this.auth.acquireOrderSyncLock(LOCK_LEASE_MS))) {
+      throw new ShopeeSyncException(
+        ShopeeSyncErrorCode.SHOPEE_OPEN_API_SYNC_IN_PROGRESS,
+        'Đang có một lượt đồng bộ đơn Shopee chạy — vui lòng chờ ít phút',
+        HttpStatus.CONFLICT,
+      );
+    }
+    let batch: ShopeeOrderSyncBatchDocument;
+    try {
+      batch = await this.orderSync.createBatch({
+        fileName: `${label}: ${unique.length} đơn`,
+        staffId,
+        source: ShopeeOrderSyncSource.OPEN_API,
+      });
+    } catch (err) {
+      await this.auth.releaseOrderSyncLock(false);
+      throw err;
+    }
+    void this.run(batch, staffId, async () => unique);
     return batch;
   }
 
@@ -100,7 +134,7 @@ export class ShopeeOpenApiOrderSyncService implements OnModuleInit, OnModuleDest
       // Orders are attributed to the admin who connected the shop (Order import needs a staff actor).
       const staffId = cred.authorizedBy.toString();
       const batch = await this.createBatch(staffId, from, to, true);
-      await this.run(batch, from, to, staffId);
+      await this.run(batch, staffId, () => this.listOrderSns(batch, from, to));
       // Keep the batch history readable: a scheduled run that found nothing leaves no trace.
       const done = await this.batchModel.findById(batch._id).select('totalOrders status').lean().exec();
       if (done && done.totalOrders === 0 && done.status !== 'FAILED') await this.batchModel.deleteOne({ _id: batch._id }).exec();
@@ -112,10 +146,10 @@ export class ShopeeOpenApiOrderSyncService implements OnModuleInit, OnModuleDest
 
   // ─── Job (lock already held) ───────────────────────────────────────────────
 
-  private async run(batch: ShopeeOrderSyncBatchDocument, from: Date, to: Date, staffId: string): Promise<void> {
+  private async run(batch: ShopeeOrderSyncBatchDocument, staffId: string, listOrderSns: () => Promise<string[]>): Promise<void> {
     let completed = false;
     try {
-      const orderSns = await this.listOrderSns(batch, from, to);
+      const orderSns = await listOrderSns();
       const groups = new Map<string, ShopeeOrderRawRow[]>();
       const preFailed: { orderCode: string; message: string }[] = [];
 

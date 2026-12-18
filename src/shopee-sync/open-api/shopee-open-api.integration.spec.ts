@@ -455,6 +455,64 @@ describe('order sync via Open API', () => {
     expect(cred!.lastOrderSyncAt).toBeInstanceOf(Date);
   });
 
+  it('re-syncs exact order codes (Đối soát) without listing by time', async () => {
+    const svc = build();
+    await connectShop(svc);
+    const seen: string[] = [];
+    shopeeHandler = (path, q) => {
+      seen.push(path);
+      switch (path) {
+        case '/api/v2/order/get_order_detail':
+          expect(q.get('order_sn_list')).toBe('SN-A,SN-B');
+          return ok({
+            order_list: [
+              {
+                order_sn: 'SN-A', order_status: 'COMPLETED', create_time: 1761700000, total_amount: 50000, buyer_username: 'a',
+                recipient_address: { name: 'A' },
+                item_list: [{ item_id: 1, item_name: 'Tên đã đổi trên Luxe Glow', model_quantity_purchased: 1, model_discounted_price: 50000 }],
+              },
+            ],
+          });
+        case '/api/v2/payment/get_escrow_detail':
+          return ok({ order_sn: q.get('order_sn'), order_income: { escrow_amount: 41000 } });
+        default:
+          return { error: 'error_not_found', message: path };
+      }
+    };
+
+    await expect(svc.orderApiSync.startSyncByOrderSns(ADMIN_ID, [' ', ''], 'Đối soát')).rejects.toThrow('Chưa chọn đơn nào');
+    const batch = await svc.orderApiSync.startSyncByOrderSns(ADMIN_ID, ['SN-A', 'SN-B', 'SN-A'], 'Đối soát');
+    const done = await waitFor(async () => {
+      const b = await models.batch.findById(batch._id).lean();
+      return b && b.status !== 'RUNNING' ? b : null;
+    });
+    expect(done).toMatchObject({ status: 'COMPLETED', fileName: 'Đối soát: 2 đơn', createdCount: 1, failedCount: 1 });
+    expect(seen).not.toContain('/api/v2/order/get_order_list');
+    expect(svc.createdOrders[0]).toMatchObject({ code: 'SN-A', status: OrderStatus.DELIVERED, paidAmount: 41000 });
+    // Khoá được nhả trong finally, sau khi batch đã ghi COMPLETED → chờ thay vì đọc ngay.
+    await waitFor(async () => (await models.cred.findOne({ key: SHOPEE_CREDENTIAL_KEY }).lean())!.orderSyncLockUntil === undefined);
+  });
+
+  it('payment lists (escrow, wallet) are signed shop calls with the expected params', async () => {
+    const svc = build();
+    await connectShop(svc);
+    const apiConfig = new ShopeeOpenApiConfigService({ get: (k: string, d?: unknown) => env[k] ?? d } as unknown as ConfigService);
+    const api = new ShopeeOpenApiService(new ShopeeOpenApiClient(apiConfig), svc.auth, apiConfig);
+    shopeeHandler = (path, q) => {
+      if (path === '/api/v2/payment/get_escrow_list') {
+        expect(Object.fromEntries(q)).toMatchObject({ release_time_from: '100', release_time_to: '200', page_size: '100', page_no: '1' });
+        return ok({ escrow_list: [{ order_sn: 'SN1', payout_amount: 1000, escrow_release_time: 150 }], more: false });
+      }
+      if (path === '/api/v2/payment/get_wallet_transaction_list') {
+        expect(Object.fromEntries(q)).toMatchObject({ create_time_from: '100', create_time_to: '200', page_size: '100', page_no: '0' });
+        return ok({ transaction_list: [{ transaction_id: 9, amount: 1000, transaction_type: 'ESCROW_VERIFIED_ADD' }], more: false });
+      }
+      return { error: 'error_not_found', message: path };
+    };
+    expect((await api.getEscrowList({ releaseTimeFrom: 100, releaseTimeTo: 200, pageNo: 1 })).escrow_list).toHaveLength(1);
+    expect((await api.getWalletTransactionList({ createTimeFrom: 100, createTimeTo: 200, pageNo: 0 })).transaction_list).toHaveLength(1);
+  });
+
   it('marks a RUNNING batch whose job died (no heartbeat for 10 min) as FAILED when batches are read', async () => {
     const svc = build();
     const old = new Date(Date.now() - 11 * 60_000);

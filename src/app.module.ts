@@ -31,6 +31,7 @@ import { NfcModule } from './nfc/nfc.module';
 import { ZaloOaRewardModule } from './zalo-oa-reward/zalo-oa-reward.module';
 import { BannersModule } from './banners/banners.module';
 import { TaxModule } from './tax/tax.module';
+import { MarketplaceReconciliationModule } from './marketplace-reconciliation/marketplace-reconciliation.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -99,6 +100,7 @@ import { HealthController } from './health.controller';
     ZaloOaRewardModule,
     BannersModule,
     TaxModule,
+    MarketplaceReconciliationModule,
   ],
   controllers: [HealthController],
 })

@@ -43,6 +43,8 @@ import {
   estimateWithheld,
   LedgerRow,
   lineFields,
+  PlatformWithheld,
+  platformWithheld,
   sumAmounts,
   TaxComputation,
   tknRowCode,
@@ -91,6 +93,8 @@ interface YearState {
   year: number;
   settings: TaxSettingView;
   rows: LedgerRow[];
+  /** "<kênh>:<mã đơn>" → thuế sàn khấu trừ thật, từ Đối soát sàn. */
+  platformWithheld: Map<string, { vat: number; pit: number }>;
   quarterlyRevenue: [number, number, number, number];
   previousYearRevenue: number;
   obligations: TaxObligation[];
@@ -102,6 +106,7 @@ interface PeriodResult {
   bySource: { channel: string; label: string; count: number; amount: number }[];
   cumulativeRevenue: number;
   withheldEstimate: { vat: number; pit: number };
+  withheldPlatform: PlatformWithheld;
 }
 
 type LeanDeclaration = TaxDeclaration & { _id: Types.ObjectId };
@@ -223,6 +228,7 @@ export class TaxService {
       return this.revenue.buildLedger(jan1 > start ? jan1 : start, vnDate(y + 1, 1, 1), start, rules);
     };
     const [rows, previous] = await Promise.all([ledger(year), ledger(year - 1)]);
+    const platformWithheld = await this.revenue.platformWithheld(rows);
     const quarterlyRevenue: [number, number, number, number] = [0, 0, 0, 0];
     for (const r of rows) quarterlyRevenue[quarterOf(r.date) - 1] += r.amount;
     const previousYearRevenue = sumAmounts(previous);
@@ -233,7 +239,7 @@ export class TaxService {
       previousYearRevenue,
       forceQuarterly: settings.filingMode === TaxFilingMode.QUARTERLY,
     });
-    return { year, settings, rows, quarterlyRevenue, previousYearRevenue, obligations };
+    return { year, settings, rows, platformWithheld, quarterlyRevenue, previousYearRevenue, obligations };
   }
 
   private computePeriod(
@@ -248,10 +254,11 @@ export class TaxService {
     const rows = cumulative ? upToEnd : upToEnd.filter((r) => r.date >= obligation.from);
     const cumulativeRevenue = sumAmounts(upToEnd);
     const withheldEstimate = estimateWithheld(rows);
+    const withheldPlatform = platformWithheld(rows, state.platformWithheld);
 
     let computation: TaxComputation;
     if (obligation.formType === TaxFormType.TKN_CNKD) {
-      computation = computeRevenueNotice(rows, withheldOverride ?? withheldEstimate);
+      computation = computeRevenueNotice(rows, withheldOverride ?? withheldPlatform);
     } else {
       const prior = cumulative ? [] : upToEnd.filter((r) => r.date < obligation.from);
       computation = computeQuarterly({
@@ -261,7 +268,7 @@ export class TaxService {
         cumulativeRevenue,
       });
     }
-    return { rows, computation, bySource: sumByChannel(rows), cumulativeRevenue, withheldEstimate };
+    return { rows, computation, bySource: sumByChannel(rows), cumulativeRevenue, withheldEstimate, withheldPlatform };
   }
 
   /** Các trường số liệu + thông tin kỳ được ghi đè mỗi lần tính lại bản nháp. */
@@ -282,6 +289,7 @@ export class TaxService {
       bySource: result.bySource,
       cumulativeRevenue: result.cumulativeRevenue,
       withheldEstimate: result.withheldEstimate,
+      withheldPlatform: result.withheldPlatform,
       ledger: result.rows,
       computedAt: new Date(),
     };
@@ -374,7 +382,10 @@ export class TaxService {
   private drift(d: LeanDeclaration, live: PeriodResult) {
     const revenue = this.periodRevenue(live.computation) - this.periodRevenue(d);
     const payable = live.computation.totals.payable - d.totals.payable;
-    return revenue || payable ? { revenue, payable } : null;
+    // Mẫu 01/TKN-CNKD kê thuế sàn đã khấu trừ — số thật từ Đối soát sàn về sau cũng làm tờ khai cũ đi.
+    const withheld =
+      live.computation.totals.withheldVat + live.computation.totals.withheldPit - (d.totals.withheldVat + d.totals.withheldPit);
+    return revenue || payable || withheld ? { revenue, payable, withheld } : null;
   }
 
   private crossingDate(rows: LedgerRow[]): Date | null {

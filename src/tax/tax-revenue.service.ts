@@ -4,8 +4,9 @@ import { FilterQuery, Model } from 'mongoose';
 import { Order, OrderDocument, OrderStatus, RETURN_SETTLED_STATUSES } from '../orders/schemas/order.schema';
 import { ExternalRevenue, ExternalRevenueDocument } from '../external-revenue/schemas/external-revenue.schema';
 import { EInvoice, EInvoiceDocument, EInvoiceKind, EInvoiceLocalStatus } from '../einvoice/schemas/einvoice.schema';
+import { MarketplaceSettlement, MarketplaceSettlementDocument } from '../marketplace-reconciliation/schemas/marketplace-settlement.schema';
 import { TaxAdjustment, TaxAdjustmentDocument } from './schemas/tax-adjustment.schema';
-import { CHANNEL_LABELS, ChannelRule, TAX_CHANNELS, TaxChannel } from './tax.constants';
+import { CHANNEL_LABELS, ChannelRule, TAX_CHANNELS, TaxActivity, TaxChannel } from './tax.constants';
 import { LedgerRow } from './tax-engine.util';
 import { vnDate, vnParts } from './tax-period.util';
 
@@ -44,7 +45,31 @@ export class TaxRevenueService {
     @InjectModel(ExternalRevenue.name) private readonly externalModel: Model<ExternalRevenueDocument>,
     @InjectModel(EInvoice.name) private readonly einvoiceModel: Model<EInvoiceDocument>,
     @InjectModel(TaxAdjustment.name) private readonly adjustmentModel: Model<TaxAdjustmentDocument>,
+    @InjectModel(MarketplaceSettlement.name) private readonly settlementModel: Model<MarketplaceSettlementDocument>,
   ) {}
+
+  /**
+   * Thuế sàn khấu trừ thật của các đơn sàn trong bảng kê, lấy từ Đối soát sàn (chỉ đơn đã có chi tiết).
+   * Khoá "<kênh>:<mã đơn>" — kênh trong bảng kê trùng tên kênh của đối soát (SHOPEE).
+   */
+  async platformWithheld(rows: LedgerRow[]): Promise<Map<string, { vat: number; pit: number }>> {
+    const byChannel = new Map<string, Set<string>>();
+    for (const r of rows) {
+      if (r.activity !== TaxActivity.PLATFORM_WITHHELD || (r.type !== 'SALE' && r.type !== 'RETURN')) continue;
+      if (!byChannel.has(r.channel)) byChannel.set(r.channel, new Set());
+      byChannel.get(r.channel)!.add(r.ref);
+    }
+    const out = new Map<string, { vat: number; pit: number }>();
+    for (const [channel, refs] of byChannel) {
+      const found = await this.settlementModel
+        .find({ channel, orderSn: { $in: Array.from(refs) }, hasDetail: true })
+        .select('orderSn withholdingVat withholdingPit')
+        .lean()
+        .exec();
+      for (const s of found) out.set(`${channel}:${s.orderSn}`, { vat: s.withholdingVat ?? 0, pit: s.withholdingPit ?? 0 });
+    }
+    return out;
+  }
 
   /** Các dòng doanh thu có ngày trong [from, to), cũ → mới. */
   async buildLedger(

@@ -4,6 +4,7 @@ import { ShopeeErrorClass, ShopeeOpenApiClient } from './shopee-open-api.client'
 import { ShopeeOpenApiConfigService } from './shopee-open-api.config';
 import type {
   ShopeeEscrowDetailResponse,
+  ShopeeEscrowListResponse,
   ShopeeItemBaseInfoResponse,
   ShopeeItemExtraInfoResponse,
   ShopeeItemListResponse,
@@ -12,6 +13,7 @@ import type {
   ShopeeOrderDetailResponse,
   ShopeeOrderListResponse,
   ShopeeTrackingNumberResponse,
+  ShopeeWalletTransactionListResponse,
 } from './shopee-open-api.types';
 
 /** Thrown by ShopeeOpenApiService once retries are exhausted — sync jobs turn it into
@@ -41,6 +43,9 @@ export const ITEM_LIST_PAGE_SIZE = 100;
 export const ORDER_LIST_PAGE_SIZE = 100;
 /** get_order_list rejects time ranges longer than 15 days. */
 export const ORDER_LIST_MAX_RANGE_S = 15 * 24 * 3600;
+/** Payment lists: 100 rows per page; windows kept under the 15-day cap other list endpoints use. */
+export const PAYMENT_LIST_PAGE_SIZE = 100;
+export const PAYMENT_LIST_MAX_RANGE_S = 14 * 24 * 3600;
 
 const ORDER_DETAIL_OPTIONAL_FIELDS = [
   'buyer_user_id',
@@ -128,6 +133,24 @@ export class ShopeeOpenApiService {
 
   getEscrowDetail(orderSn: string) {
     return this.call<ShopeeEscrowDetailResponse>('/api/v2/payment/get_escrow_detail', { order_sn: orderSn });
+  }
+
+  getEscrowList(params: { releaseTimeFrom: number; releaseTimeTo: number; pageNo: number }) {
+    return this.call<ShopeeEscrowListResponse>('/api/v2/payment/get_escrow_list', {
+      release_time_from: params.releaseTimeFrom,
+      release_time_to: params.releaseTimeTo,
+      page_size: PAYMENT_LIST_PAGE_SIZE,
+      page_no: params.pageNo,
+    });
+  }
+
+  getWalletTransactionList(params: { createTimeFrom: number; createTimeTo: number; pageNo: number }) {
+    return this.call<ShopeeWalletTransactionListResponse>('/api/v2/payment/get_wallet_transaction_list', {
+      create_time_from: params.createTimeFrom,
+      create_time_to: params.createTimeTo,
+      page_size: PAYMENT_LIST_PAGE_SIZE,
+      page_no: params.pageNo,
+    });
   }
 
   // ─── Core ──────────────────────────────────────────────────────────────────

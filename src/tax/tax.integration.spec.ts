@@ -6,6 +6,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import * as XLSX from 'xlsx';
 import { EInvoice, EInvoiceSchema } from '../einvoice/schemas/einvoice.schema';
 import { ExternalRevenue, ExternalRevenueSchema } from '../external-revenue/schemas/external-revenue.schema';
+import { MarketplaceSettlement, MarketplaceSettlementSchema } from '../marketplace-reconciliation/schemas/marketplace-settlement.schema';
 import { Order, OrderDocument, OrderSchema } from '../orders/schemas/order.schema';
 import { Staff, StaffDocument, StaffSchema } from '../staff/schemas/staff.schema';
 import { UpdateTaxSettingDto } from './dto/tax.dto';
@@ -35,6 +36,7 @@ let externals: Model<ExternalRevenue>;
 let invoices: Model<EInvoice>;
 let declarations: Model<TaxDeclarationDocument>;
 let reminders: Model<TaxReminderDocument>;
+let settlements: Model<MarketplaceSettlement>;
 let tax: TaxService;
 let automation: TaxAutomationService;
 const audit = { log: jest.fn().mockResolvedValue(undefined) };
@@ -93,8 +95,9 @@ beforeAll(async () => {
   declarations = model<TaxDeclarationDocument>(TaxDeclaration.name, TaxDeclarationSchema);
   reminders = model<TaxReminderDocument>(TaxReminder.name, TaxReminderSchema);
   const adjustments = model<TaxAdjustment>(TaxAdjustment.name, TaxAdjustmentSchema);
+  settlements = model<MarketplaceSettlement>(MarketplaceSettlement.name, MarketplaceSettlementSchema);
   await Promise.all([declarations.init(), reminders.init()]);
-  const revenue = new TaxRevenueService(orders, externals as never, invoices as never, adjustments as never);
+  const revenue = new TaxRevenueService(orders, externals as never, invoices as never, adjustments as never, settlements as never);
   tax = new TaxService(
     model<TaxSettingDocument>(TaxSetting.name, TaxSettingSchema),
     declarations,
@@ -210,6 +213,31 @@ describe('tờ khai ≤ 1 tỷ', () => {
     expect(reset.refund.mode).toBe('REFUND');
   });
 
+  it('thuế sàn: đơn có dữ liệu đối soát lấy số Shopee thật, đơn khác ước tính; số về sau làm tờ khai lệch', async () => {
+    const settle = (orderSn: string, vat: number, pit: number) =>
+      settlements.create({ channel: 'SHOPEE', orderSn, releasedAt: at('2026-09-10'), payoutAmount: 1, hasDetail: true, withholdingVat: vat, withholdingPit: pit });
+    await order({ subtotal: 10 * M, externalRef: { channel: 'SHOPEE', code: 'SP4' }, createdAt: at('2026-09-01') });
+    await order({ subtotal: 2 * M, externalRef: { channel: 'SHOPEE', code: 'SP5' }, createdAt: at('2026-09-01') });
+    await settle('SP4', 98_000, 34_300);
+    // Chỉ có số tổng, chưa có chi tiết → vẫn ước tính.
+    await settlements.create({ channel: 'SHOPEE', orderSn: 'SP5', releasedAt: at('2026-09-10'), payoutAmount: 1, hasDetail: false, withholdingVat: 1 });
+    const id = await makeH2();
+    let d = await tax.getDeclaration(id);
+    expect(d.totals).toMatchObject({ withheldVat: 98_000 + 20_000, withheldPit: 34_300 + 10_000 });
+    expect(d.withheldPlatform).toMatchObject({ actualOrders: 1, actualVat: 98_000, actualPit: 34_300, estimatedRows: 1 });
+    expect(d.withheldEstimate).toEqual({ vat: 120_000, pit: 60_000 });
+    expect(d.drift).toBeNull();
+
+    await settlements.updateOne({ orderSn: 'SP5' }, { $set: { hasDetail: true, withholdingVat: 19_500, withholdingPit: 6_800 } });
+    d = await tax.getDeclaration(id);
+    expect(d.drift).toEqual({ revenue: 0, payable: 0, withheld: 19_500 + 6_800 - 30_000 });
+    await tax.recalculate(id, staffId);
+    d = await tax.getDeclaration(id);
+    expect(d.totals).toMatchObject({ withheldVat: 117_500, withheldPit: 41_100 });
+    expect(d.withheldPlatform).toMatchObject({ actualOrders: 2, estimatedRows: 0 });
+    expect(d.drift).toBeNull();
+  });
+
   it('điều chỉnh tay cập nhật số liệu; ngoài kỳ bị chặn', async () => {
     const id = await makeH2();
     await tax.addAdjustment(id, { date: '2026-10-01', channel: 'WEBSITE', amount: 3 * M, note: 'Bán tại hội chợ' }, staffId);
@@ -247,7 +275,7 @@ describe('nộp và bổ sung', () => {
     await expect(tax.deleteDraft(id, staffId)).rejects.toThrow('đã nộp');
 
     await order({ total: 7 * M, deliveredAt: at('2026-12-30') });
-    expect((await tax.getDeclaration(id)).drift).toEqual({ revenue: 7 * M, payable: 0 });
+    expect((await tax.getDeclaration(id)).drift).toEqual({ revenue: 7 * M, payable: 0, withheld: 0 });
 
     const amended = await tax.amend(id, staffId);
     expect(amended.amendmentNo).toBe(1);
@@ -358,7 +386,7 @@ describe('tự động', () => {
     }
     const d = await tax.getDeclaration(id);
     expect(d.totals.revenue).toBe(5 * M);
-    expect(d.drift).toEqual({ revenue: 1 * M, payable: 0 });
+    expect(d.drift).toEqual({ revenue: 1 * M, payable: 0, withheld: 0 });
   });
 });
 

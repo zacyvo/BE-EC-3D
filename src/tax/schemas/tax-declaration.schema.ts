@@ -95,6 +95,15 @@ export class TaxDeclaration {
   @Prop({ default: 0 }) cumulativeRevenue: number;
   /** Thuế sàn khấu trừ ước tính — so với số admin nhập từ chứng từ. */
   @Prop({ type: MongooseSchema.Types.Mixed }) withheldEstimate: { vat: number; pit: number };
+  /** Thuế sàn khấu trừ dùng khi chưa nhập theo chứng từ: số thật của đơn có đối soát + ước tính phần còn lại. */
+  @Prop({ type: MongooseSchema.Types.Mixed }) withheldPlatform?: {
+    vat: number;
+    pit: number;
+    actualOrders: number;
+    actualVat: number;
+    actualPit: number;
+    estimatedRows: number;
+  };
   @Prop({ type: TaxWithheldOverrideSchema }) withheldOverride?: TaxWithheldOverride;
   @Prop({ type: TaxRefundSchema, default: () => ({}) }) refund: TaxRefund;
   /** Bảng kê từng dòng doanh thu tại lúc tính — lưu lại để giải trình với cơ quan thuế. */

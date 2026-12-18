@@ -63,5 +63,8 @@ import { ShopeeOpenApiAdminController, ShopeeOpenApiCallbackController } from '.
     ShopeeOpenApiProductSyncService,
     ShopeeOpenApiOrderSyncService,
   ],
+  // Đối soát sàn (marketplace-reconciliation) reads Shopee payment APIs through the same
+  // token/throttle layer and re-syncs mismatched orders through the order pipeline.
+  exports: [ShopeeSyncConfigService, ShopeeOpenApiConfigService, ShopeeOpenApiAuthService, ShopeeOpenApiService, ShopeeOpenApiOrderSyncService],
 })
 export class ShopeeSyncModule {}

@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AuditModule } from '../audit/audit.module';
 import { EInvoice, EInvoiceSchema } from '../einvoice/schemas/einvoice.schema';
 import { ExternalRevenue, ExternalRevenueSchema } from '../external-revenue/schemas/external-revenue.schema';
+import { MarketplaceSettlement, MarketplaceSettlementSchema } from '../marketplace-reconciliation/schemas/marketplace-settlement.schema';
 import { Order, OrderSchema } from '../orders/schemas/order.schema';
 import { PaymentsModule } from '../payments/payments.module';
 import { Staff, StaffSchema } from '../staff/schemas/staff.schema';
@@ -28,6 +29,8 @@ import { TaxService } from './tax.service';
       { name: ExternalRevenue.name, schema: ExternalRevenueSchema },
       { name: EInvoice.name, schema: EInvoiceSchema },
       { name: Staff.name, schema: StaffSchema },
+      // Chỉ đọc: thuế sàn khấu trừ thật của từng đơn (Đối soát sàn).
+      { name: MarketplaceSettlement.name, schema: MarketplaceSettlementSchema },
     ]),
     AuditModule,
     PaymentsModule,

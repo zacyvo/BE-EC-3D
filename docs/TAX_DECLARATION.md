@@ -52,8 +52,14 @@ Doanh thu trước ngày bắt đầu kinh doanh không đưa vào tờ khai, ch
 - Giảm 30% TNCN năm 2026 và 2027 nếu doanh thu năm ≤ 10 tỷ (NQ 43/2026/QH16, NĐ 398/2026), kèm phụ lục Mẫu 01.
 - Doanh thu qua sàn có đặt hàng và thanh toán (Shopee, TikTok Shop): sàn đã khấu trừ và nộp thay. Không kê
   trên `01/CNKD` nhưng vẫn tính vào ngưỡng 1 tỷ. Trên `01/TKN-CNKD` kê ở dòng [09], cột (11), (12).
-- Số thuế sàn khấu trừ là ước tính (1% GTGT; 0,5% TNCN, giảm 30% từ 29/10/2026) tới khi admin nhập theo
-  chứng từ. Cả năm ≤ 1 tỷ thì được đề nghị hoàn hoặc bù trừ (mục E).
+- Số thuế sàn khấu trừ, theo thứ tự ưu tiên (`platformWithheld` trong `tax-engine.util.ts`):
+  1. Admin nhập theo chứng từ khấu trừ của sàn (ghi đè cả kỳ).
+  2. Đơn Shopee đã có dữ liệu ở **Đối soát sàn TMĐT** (`marketplace_settlements`, `hasDetail: true`): lấy đúng
+     `withholding_vat_tax`, `withholding_pit_tax` Shopee trả về cho đơn đó. Dòng trả hàng của đơn này bị bỏ qua
+     vì số của Shopee đã là số sau trả hàng.
+  3. Còn lại: ước tính 1% GTGT; 0,5% TNCN, giảm 30% từ 29/10/2026.
+  Cả năm ≤ 1 tỷ thì được đề nghị hoàn hoặc bù trừ (mục E). Sau khi nộp, nếu số đối soát mới làm số thuế sàn
+  đổi, trang báo lệch (`drift.withheld`). Xem `MARKETPLACE_RECONCILIATION.md`.
 
 ## Vòng đời tờ khai
 

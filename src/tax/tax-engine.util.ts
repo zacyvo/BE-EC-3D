@@ -87,6 +87,44 @@ export function estimateWithheld(rows: LedgerRow[]): { vat: number; pit: number 
   return { vat: Math.max(0, vat), pit: Math.max(0, pit) };
 }
 
+export interface PlatformWithheld {
+  vat: number;
+  pit: number;
+  /** Số đơn lấy đúng số sàn khấu trừ (từ Đối soát sàn). */
+  actualOrders: number;
+  actualVat: number;
+  actualPit: number;
+  /** Số dòng bảng kê còn phải ước tính (đơn chưa có dữ liệu thanh toán, doanh thu nhập tay…). */
+  estimatedRows: number;
+}
+
+/**
+ * Thuế sàn đã khấu trừ: đơn có dữ liệu thanh toán của sàn (marketplace_settlements) lấy đúng số sàn
+ * trừ, phần còn lại ước tính. Số của sàn là số cuối của đơn, nên dòng trả hàng của đơn đó không trừ thêm.
+ */
+export function platformWithheld(rows: LedgerRow[], actual: Map<string, { vat: number; pit: number }>): PlatformWithheld {
+  const out = { vat: 0, pit: 0, actualOrders: 0, actualVat: 0, actualPit: 0, estimatedRows: 0 };
+  const counted = new Set<string>();
+  const estimate: LedgerRow[] = [];
+  for (const r of rows) {
+    if (r.activity !== TaxActivity.PLATFORM_WITHHELD) continue;
+    const known = (r.type === 'SALE' || r.type === 'RETURN') && actual.get(`${r.channel}:${r.ref}`);
+    if (known) {
+      if (r.type === 'SALE' && !counted.has(r.ref)) {
+        counted.add(r.ref);
+        out.actualOrders += 1;
+        out.actualVat += known.vat;
+        out.actualPit += known.pit;
+      }
+      continue;
+    }
+    estimate.push(r);
+    out.estimatedRows += 1;
+  }
+  const est = estimateWithheld(estimate);
+  return { ...out, vat: out.actualVat + est.vat, pit: out.actualPit + est.pit };
+}
+
 function vnYear(d: Date): number {
   return new Date(d.getTime() + 7 * 3600_000).getUTCFullYear();
 }

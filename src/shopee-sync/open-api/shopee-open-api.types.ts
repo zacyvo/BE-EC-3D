@@ -176,20 +176,86 @@ export interface ShopeeTrackingNumberResponse {
   tracking_number?: string;
 }
 
-/** payment/get_escrow_detail — the per-order settlement Shopee pays the seller. */
+/** One entry of payment/get_escrow_detail `order_income.order_adjustment`. */
+export interface ShopeeOrderAdjustment {
+  amount?: number;
+  date?: number;
+  currency?: string;
+  adjustment_reason?: string;
+}
+
+/**
+ * payment/get_escrow_detail — the per-order settlement Shopee pays the seller. Field names follow the
+ * v2 reference as mirrored by the community SDK (open.shopee.com blocks automated reads); every field
+ * is optional so a missing one degrades to "unknown", never to a crash.
+ */
 export interface ShopeeEscrowDetailResponse {
   order_sn?: string;
+  buyer_user_name?: string;
   return_order_sn_list?: string[];
   order_income?: {
     /** What the seller actually receives after every fee/tax/subsidy. */
     escrow_amount?: number;
     buyer_total_amount?: number;
+    original_price?: number;
+    order_original_price?: number;
+    order_selling_price?: number;
+    order_discounted_price?: number;
+    seller_discount?: number;
+    shopee_discount?: number;
+    voucher_from_seller?: number;
+    voucher_from_shopee?: number;
+    coins?: number;
     buyer_paid_shipping_fee?: number;
     actual_shipping_fee?: number;
+    final_shipping_fee?: number;
     shopee_shipping_rebate?: number;
+    reverse_shipping_fee?: number;
+    seller_return_refund?: number;
+    drc_adjustable_refund?: number;
     commission_fee?: number;
     service_fee?: number;
     seller_transaction_fee?: number;
+    order_ams_commission_fee?: number;
+    campaign_fee?: number;
     escrow_tax?: number;
+    /** VN: platforms withhold VAT / PIT from household & individual sellers (NĐ 117/2025). */
+    withholding_vat_tax?: number;
+    withholding_pit_tax?: number;
+    withholding_cit_tax?: number;
+    tax_registration_code?: string;
+    order_adjustment?: ShopeeOrderAdjustment[];
+    total_adjustment_amount?: number;
+    escrow_amount_after_adjustment?: number;
   };
+}
+
+/** payment/get_escrow_list — orders whose money Shopee released in a time window. */
+export interface ShopeeEscrowListResponse {
+  escrow_list?: { order_sn?: string; payout_amount?: number; escrow_release_time?: number }[];
+  more?: boolean;
+}
+
+/** One movement of the shop's Shopee wallet (payment/get_wallet_transaction_list, local shops). */
+export interface ShopeeWalletTransaction {
+  transaction_id?: number | string;
+  status?: string;
+  /** A name such as ESCROW_VERIFIED_ADD, or its numeric code — both are handled. */
+  transaction_type?: string | number;
+  amount?: number;
+  current_balance?: number;
+  create_time?: number;
+  order_sn?: string;
+  refund_sn?: string;
+  withdrawal_type?: string;
+  withdrawal_id?: number | string;
+  transaction_fee?: number;
+  description?: string;
+  reason?: string;
+  money_flow?: string;
+}
+
+export interface ShopeeWalletTransactionListResponse {
+  transaction_list?: ShopeeWalletTransaction[];
+  more?: boolean;
 }
