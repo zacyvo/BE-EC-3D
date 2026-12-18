@@ -155,7 +155,9 @@ describe('PadesSignService', () => {
     const m = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)/.exec(text)!;
     const hexStart = Number(m[2]) + 1;
     const hexEnd = Number(m[3]) - 1;
-    const hex = text.slice(hexStart, hexEnd).replace(/(00)+$/, '');
+    // Giữ nguyên phần đệm 0: parseAllBytes:false đã bỏ qua byte thừa sau CMS. Cắt "00" ở cuối sẽ cắt nhầm
+    // byte 0x00 thật của chữ ký (khoảng 1/256 lần).
+    const hex = text.slice(hexStart, hexEnd);
     const cms = forge.asn1.fromDer(forge.util.createBuffer(Buffer.from(hex, 'hex').toString('binary')), {
       parseAllBytes: false,
     } as unknown as boolean);
