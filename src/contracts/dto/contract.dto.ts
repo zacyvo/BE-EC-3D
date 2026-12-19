@@ -18,7 +18,12 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { ContractStatus, ContractTemplate, PaymentInfoType } from '../schemas/contract.schema';
+import {
+  ContractStatus,
+  ContractTemplate,
+  PaymentInfoType,
+  SimpleSignatureMethod,
+} from '../schemas/contract.schema';
 
 /** Di động 10 số (0xxxxxxxxx) hoặc máy bàn 11 số có mã vùng (02xxxxxxxxx) */
 const PHONE_REGEX = /^(0|\+84)\d{9,10}$/;
@@ -307,7 +312,7 @@ export class PublicUpdateDto {
   @IsOptional() @IsString() @MaxLength(2000) userNote?: string;
 }
 
-/** Chữ ký điện tử đơn giản (canvas) — fallback khi khách không có chữ ký số thật */
+/** Chữ ký điện tử đơn giản (vẽ tay / nhập tên) — khi khách không có chữ ký số thật */
 export class SubmitSimpleSignatureDto {
   @IsString()
   @IsNotEmpty({ message: 'Vui lòng ký trước khi xác nhận' })
@@ -317,6 +322,11 @@ export class SubmitSimpleSignatureDto {
   @IsNotEmpty({ message: 'Vui lòng nhập họ tên xác nhận' })
   @MaxLength(120)
   confirmedName: string;
+
+  /** Không gửi → DRAWN */
+  @IsOptional()
+  @IsEnum(SimpleSignatureMethod, { message: 'Cách ký không hợp lệ' })
+  method?: SimpleSignatureMethod;
 }
 
 // ── Admin — phụ lục hợp đồng ─────────────────────────────────────────────────

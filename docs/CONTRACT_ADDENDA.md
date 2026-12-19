@@ -12,7 +12,7 @@ Văn bản hợp đồng gốc giữ nguyên; tổng thanh toán = giá trị h�
 | Nội dung | Ít nhất 1 hạng mục hoặc nội dung sửa đổi. Hạng mục: sản phẩm danh mục (giá vốn lấy từ sản phẩm) hoặc tự nhập (gia công, dịch vụ — admin nhập giá vốn). Giá trị = tổng thành tiền, có thể 0 (VD: chỉ đổi ngày giao). |
 | Thanh toán | Lịch riêng cho giá trị phụ lục, 1–5 lần, tổng 100%. Mặc định: gộp vào lần thanh toán cuối của HĐ. |
 | Số phụ lục | Tăng dần, không dùng lại số đã xoá/hủy. JOYLOVE_ADVANCE bắt đầu từ **03** (văn bản HĐ đã có Phụ lục 01/02). |
-| Ký số | Mỗi phụ lục có PDF + chữ ký riêng, cùng quy tắc với hợp đồng: Bên B ký trên hệ thống (.p12 / chứng thư server) hoặc ký ngoài rồi tải lên; Bên A ký PKI chồng lên hoặc ký đơn giản (canvas) qua link hợp đồng. |
+| Ký số | Mỗi phụ lục có PDF + chữ ký riêng, cùng quy tắc với hợp đồng: Bên B ký trên hệ thống (.p12 / chứng thư server) hoặc ký ngoài rồi tải lên; Bên A ký bằng USB token, vẽ chữ ký hoặc nhập tên qua link hợp đồng. Bên nào ký trước cũng được (xem CONTRACT_DIGITAL_SIGNING.md). |
 | Hoàn tất HĐ (SUCCESS) | Bị chặn nếu còn phụ lục DRAFT (force cũng không bỏ qua được). Phụ lục FINAL thiếu chữ ký Bên A hoặc Bên B thì chỉ hoàn tất được bằng **Admin Force Success** (xem `CONTRACT_DIGITAL_SIGNING.md`). Doanh thu ghi nhận = `totalAmount + addendaAmount`, giá vốn cộng hạng mục phụ lục. |
 | HĐĐT | Prefill hoá đơn từ hợp đồng (admin) gồm cả hạng mục phụ lục đã chốt. |
 

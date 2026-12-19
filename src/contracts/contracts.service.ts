@@ -24,6 +24,7 @@ import {
   PaymentInfoType,
   PaymentInstallment,
   SignatureMode,
+  SimpleSignatureMethod,
   LEGACY_PAYMENT_SCHEDULE_LENGTHS,
   TEMPLATE_PAYMENT_SCHEDULES,
 } from './schemas/contract.schema';
@@ -65,6 +66,16 @@ import {
   UpdateContractStatusDto,
   UpdateImportedContractDto,
 } from './dto/contract.dto';
+import {
+  findNewSignature,
+  isSigned,
+  latestDigitallySignedUrl,
+  latestPdfUrl,
+  partyASignedInPdf,
+  RESIGN_AFTER_PARTY_A_REJECTED,
+  saveSignature,
+  stampPartyASignature,
+} from './signing-order';
 
 /** File PDF admin tải lên khi import hợp đồng */
 export interface ImportedPdfFile {
@@ -452,6 +463,7 @@ export class ContractsService {
         rejectReason: sig.rejectReason,
         simpleSignature: sig.simpleSignature && {
           canvasImageUrl: sig.simpleSignature.canvasImageUrl,
+          method: sig.simpleSignature.method ?? SimpleSignatureMethod.DRAWN,
           confirmedName: sig.simpleSignature.confirmedName,
           confirmedAt: sig.simpleSignature.confirmedAt,
         },
@@ -1119,14 +1131,18 @@ export class ContractsService {
     return this.toAdminResponse(contract);
   }
 
+  /** PDF chưa ký số của Bên B. Khách đã ký trước mà Bên B chưa ký → trả bản có chữ ký khách để Bên B ký lên */
   async getUnsignedPdfBuffer(id: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.contractModel
       .findById(id)
-      .select('unsignedPdfUrl contractNo source')
+      .select('unsignedPdfUrl partyASignature partyBSignature contractNo source')
       .exec();
     if (!contract?.unsignedPdfUrl) throw new NotFoundException('Chưa có file PDF chưa ký cho hợp đồng này');
-    const buffer = await this.documentStorageService.downloadPdf(contract.unsignedPdfUrl);
-    const suffix = this.isImported(contract) ? 'ban-import' : 'chua-ky';
+    const forPartyB = !isSigned(contract.partyBSignature) && partyASignedInPdf(contract);
+    const buffer = await this.documentStorageService.downloadPdf(
+      forPartyB ? latestPdfUrl(contract)! : contract.unsignedPdfUrl,
+    );
+    const suffix = forPartyB ? 'khach-da-ky' : this.isImported(contract) ? 'ban-import' : 'chua-ky';
     return { buffer, filename: `hop-dong-${contract.contractNo.replace(/\//g, '-')}-${suffix}.pdf` };
   }
 
@@ -1155,8 +1171,8 @@ export class ContractsService {
 
   /**
    * Admin upload PDF đã ký bởi Bên B (ký ngoài hệ thống bằng phần mềm ký số riêng trên máy có
-   * cắm USB token). Xác thực: (1) file là bản nối thêm từ đúng PDF chưa ký hệ thống đã tạo —
-   * không bị chỉnh sửa nội dung, (2) chữ ký PAdES/CMS nhúng trong file hợp lệ về mặt mật mã.
+   * cắm USB token). Xác thực: (1) file là bản nối thêm từ đúng PDF mới nhất của hệ thống (có chữ
+   * ký khách nếu khách ký trước) — không bị chỉnh sửa nội dung, (2) chữ ký PAdES/CMS nhúng trong file hợp lệ về mặt mật mã.
    * KHÔNG xác minh chuỗi CA gốc — xem PartyBSignature.chainValidated.
    */
   async uploadPartyBSigned(id: string, fileBuffer: Buffer, staffId: string) {
@@ -1164,8 +1180,8 @@ export class ContractsService {
     if (!contract) throw new NotFoundException('Hợp đồng không tồn tại');
     this.assertPartyBCanSign(contract);
 
-    const unsignedBuffer = await this.documentStorageService.downloadPdf(contract.unsignedPdfUrl!);
-    return this.acceptPartyBSignedPdf(contract, unsignedBuffer, fileBuffer, staffId, PartySignMethod.EXTERNAL_UPLOAD);
+    const latest = await this.documentStorageService.downloadPdf(latestPdfUrl(contract)!);
+    return this.acceptPartyBSignedPdf(contract, latest, fileBuffer, staffId, PartySignMethod.EXTERNAL_UPLOAD);
   }
 
   /** Thông tin cấu hình ký số trên hệ thống — FE dùng để hiển thị lựa chọn chứng thư server */
@@ -1177,7 +1193,7 @@ export class ContractsService {
    * Bên B (Luxe Glow) ký số trực tiếp trên hệ thống bằng chứng thư dạng file PKCS#12: tải file
    * .p12/.pfx lên khi ký (không lưu lại) hoặc dùng chứng thư cấu hình sẵn trên server (bắt buộc
    * nhập lại mật khẩu tài khoản admin). Chữ ký PAdES được nối thêm (incremental update) vào đúng
-   * PDF chưa ký đã chốt, kèm khung chữ ký hiển thị tại mục "ĐẠI DIỆN BÊN B", rồi đi qua cùng bước
+   * PDF mới nhất (có chữ ký khách nếu khách ký trước), kèm khung chữ ký hiển thị tại mục "ĐẠI DIỆN BÊN B", rồi đi qua cùng bước
    * xác thực với file upload (tamper-check + verify) trước khi lưu.
    */
   async signPartyBInSystem(id: string, dto: SignContractDto, certFile: Buffer | undefined, staffId: string) {
@@ -1207,18 +1223,22 @@ export class ContractsService {
     }
     assertCertificateUsable(credentials.certificate);
 
-    const unsignedBuffer = await this.documentStorageService.downloadPdf(contract.unsignedPdfUrl!);
+    const latest = await this.documentStorageService.downloadPdf(latestPdfUrl(contract)!);
     let appearance = null;
     if (dto.visible !== false) {
       try {
-        appearance = await this.signaturePlacementService.resolve(unsignedBuffer, 'B');
+        // Tìm vị trí trên bản gốc — chữ khách thêm vào khi ký trước không ảnh hưởng khung Bên B
+        const original = partyASignedInPdf(contract)
+          ? await this.documentStorageService.downloadPdf(contract.unsignedPdfUrl!)
+          : latest;
+        appearance = await this.signaturePlacementService.resolve(original, 'B');
       } catch (err) {
         // Không dựng được vị trí hiển thị → vẫn ký (chữ ký ẩn), không chặn nghiệp vụ
         this.logger.warn(`Không xác định được vị trí chữ ký cho HĐ ${contract.contractNo}: ${(err as Error).message}`);
       }
     }
 
-    const signedBuffer = await this.padesSignService.sign(unsignedBuffer, {
+    const signedBuffer = await this.padesSignService.sign(latest, {
       credentials,
       reason: `Ký hợp đồng số ${contract.contractNo}`,
       location: contract.signPlace || undefined,
@@ -1226,31 +1246,31 @@ export class ContractsService {
       fieldNamePrefix: 'BenB',
     });
 
-    return this.acceptPartyBSignedPdf(contract, unsignedBuffer, signedBuffer, staffId, method);
+    return this.acceptPartyBSignedPdf(contract, latest, signedBuffer, staffId, method);
   }
 
   /** Xác thực PDF đã ký Bên B (dù ký ngoài hay ký trên hệ thống) rồi lưu trữ + ghi nhận */
   private async acceptPartyBSignedPdf(
     contract: ContractDocument,
-    unsignedBuffer: Buffer,
+    latest: Buffer,
     fileBuffer: Buffer,
     staffId: string,
     method: PartySignMethod,
   ) {
     const id = contract._id.toString();
     const signedInSystem = method !== PartySignMethod.EXTERNAL_UPLOAD;
-    await this.tamperCheckService.assertIncrementalOnly(unsignedBuffer, fileBuffer);
-
-    const signatures = this.padesVerifyService.verify(fileBuffer);
-    const sig = signatures[signatures.length - 1];
-    const valid = !!sig && sig.coversToEndOfFile && sig.digestValid && sig.signatureValid;
+    const sig = await findNewSignature({
+      latest,
+      uploaded: fileBuffer,
+      otherParty: 'A',
+      tamperCheck: this.tamperCheckService,
+      padesVerify: this.padesVerifyService,
+    });
+    const valid = sig.coversToEndOfFile && sig.digestValid && sig.signatureValid;
     if (!valid && signedInSystem) {
       // File do chính hệ thống ký mà không qua được verify → lỗi hệ thống, không đánh dấu REJECTED
       this.logger.error(`Chữ ký số do hệ thống tạo không qua được bước xác thực (HĐ ${contract.contractNo})`);
       throw new InternalServerErrorException('Ký số thất bại — chữ ký tạo ra không hợp lệ, vui lòng thử lại');
-    }
-    if (signatures.length === 0) {
-      throw new BadRequestException('Không tìm thấy chữ ký số hợp lệ trong file tải lên');
     }
     if (!valid) {
       contract.partyBSignature = {
@@ -1287,8 +1307,9 @@ export class ContractsService {
       rejectReason: '',
       uploadedBy: staffId,
       signMethod: method,
+      includesPartyA: partyASignedInPdf(contract),
     } as any;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: staffId,
@@ -1302,6 +1323,7 @@ export class ContractsService {
         signerCertSerial: sig.signerCertSerial,
         signingTime: sig.signingTime,
         signMethod: method,
+        includesPartyA: contract.partyBSignature.includesPartyA,
       },
     });
 
@@ -1309,21 +1331,15 @@ export class ContractsService {
   }
 
   /**
-   * Xuất PDF hợp đồng kèm chữ ký số — bản mới nhất: đã ký Bên A (PKI, chồng lên chữ ký Bên B)
-   * nếu có, ngược lại bản đã ký Bên B.
+   * Xuất PDF hợp đồng kèm chữ ký số — bản mới nhất (của bên ký sau cùng).
    */
   async getSignedPdfBuffer(id: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.contractModel
       .findById(id)
-      .select('contractNo partyBSignature partyASignature')
+      .select('contractNo unsignedPdfUrl partyBSignature partyASignature')
       .exec();
     if (!contract) throw new NotFoundException('Hợp đồng không tồn tại');
-    const a = contract.partyASignature;
-    const b = contract.partyBSignature;
-    const url =
-      (a?.status === PartySignatureStatus.VERIFIED && a.mode === SignatureMode.PKI && a.signedPdfUrl) ||
-      (b?.status === PartySignatureStatus.VERIFIED && b.signedPdfUrl) ||
-      undefined;
+    const url = latestDigitallySignedUrl(contract);
     if (!url) throw new NotFoundException('Hợp đồng chưa có bản PDF đã ký số');
     const buffer = await this.documentStorageService.downloadPdf(url);
     return { buffer, filename: `hop-dong-${contract.contractNo.replace(/\//g, '-')}-da-ky-so.pdf` };
@@ -1331,7 +1347,8 @@ export class ContractsService {
 
   /**
    * Admin từ chối chữ ký Bên A đã VERIFIED về mặt mật mã nhưng chứng thư không đáng tin cậy
-   * (chain review thủ công — hệ thống không tự động xác minh chuỗi CA gốc).
+   * (chain review thủ công — hệ thống không tự động xác minh chuỗi CA gốc), hoặc chữ ký vẽ tay /
+   * nhập tên không đúng.
    */
   async rejectPartyASignature(id: string, dto: RejectSignatureDto, staffId: string) {
     const contract = await this.contractModel.findById(id).exec();
@@ -1342,7 +1359,13 @@ export class ContractsService {
 
     contract.partyASignature.status = PartySignatureStatus.REJECTED;
     contract.partyASignature.rejectReason = dto.reason;
-    await contract.save();
+    // Bên B đã ký lên bản có chữ ký khách → file đó không dùng được nữa, Bên B phải ký lại
+    const resetPartyB = isSigned(contract.partyBSignature) && contract.partyBSignature.includesPartyA;
+    if (resetPartyB) {
+      contract.partyBSignature.status = PartySignatureStatus.REJECTED;
+      contract.partyBSignature.rejectReason = RESIGN_AFTER_PARTY_A_REJECTED;
+    }
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: staffId,
@@ -1350,7 +1373,7 @@ export class ContractsService {
       action: 'CONTRACT_PARTY_A_SIGNATURE_REJECT',
       module: 'contracts',
       targetId: id,
-      afterData: { reason: dto.reason },
+      afterData: { reason: dto.reason, resetPartyB },
     });
 
     return this.toAdminResponse(contract);
@@ -1518,54 +1541,60 @@ export class ContractsService {
 
   /**
    * PDF để khách xem văn bản hợp đồng (HĐ import không dựng được HTML từ template) — trả bản
-   * mới nhất: đã ký Bên A (PKI) > đã ký Bên B > bản gốc.
+   * mới nhất (xem latestPdfUrl).
    */
   async getPublicDocumentView(token: string, jwt?: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.resolveAuthorized(token, jwt);
-    const a = contract.partyASignature;
-    const b = contract.partyBSignature;
-    const url =
-      (a?.status === PartySignatureStatus.VERIFIED && a.mode === SignatureMode.PKI && a.signedPdfUrl) ||
-      (b?.status === PartySignatureStatus.VERIFIED && b.signedPdfUrl) ||
-      contract.unsignedPdfUrl;
+    const url = latestPdfUrl(contract);
     if (!url) throw new NotFoundException('Hợp đồng chưa có file PDF');
     const buffer = await this.documentStorageService.downloadPdf(url);
     return { buffer, filename: `hop-dong-${contract.contractNo.replace(/\//g, '-')}.pdf` };
   }
 
-  /** PDF khách cần tải về để ký chồng lên (luôn là bản đã có chữ ký Bên B) */
+  /** Khách ký được khi hợp đồng đã chốt — không phụ thuộc Bên B đã ký hay chưa */
+  private assertPartyACanSign(contract: ContractDocument): void {
+    if (![ContractStatus.FINAL, ContractStatus.SUCCESS].includes(contract.status)) {
+      throw new BadRequestException('Hợp đồng chưa chốt bản chính thức hoặc đã hủy, không thể ký');
+    }
+    if (isSigned(contract.partyASignature)) {
+      throw new BadRequestException('Hợp đồng đã có chữ ký hợp lệ của Bên A, không thể ghi đè');
+    }
+    if (isSigned(contract.partyBSignature)) return;
+    if (this.isImported(contract) && contract.offlineSigned) {
+      throw new BadRequestException('Hợp đồng đã được hai bên ký trực tiếp, không cần ký lại');
+    }
+    if (!contract.unsignedPdfUrl) {
+      throw new BadRequestException('Hợp đồng chưa có file PDF để ký — vui lòng liên hệ cửa hàng');
+    }
+  }
+
+  /** PDF khách cần tải về để ký: bản mới nhất (có chữ ký Bên B nếu Bên B ký trước) */
   async getDocumentToSign(token: string, jwt?: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.resolveAuthorized(token, jwt);
-    if (contract.partyBSignature?.status !== PartySignatureStatus.VERIFIED || !contract.partyBSignature.signedPdfUrl) {
-      throw new BadRequestException('Hợp đồng chưa được Bên B ký, chưa thể ký');
-    }
-    const buffer = await this.documentStorageService.downloadPdf(contract.partyBSignature.signedPdfUrl);
+    this.assertPartyACanSign(contract);
+    const url = latestPdfUrl(contract);
+    if (!url) throw new NotFoundException('Hợp đồng chưa có file PDF');
+    const buffer = await this.documentStorageService.downloadPdf(url);
     return { buffer, filename: `hop-dong-${contract.contractNo.replace(/\//g, '-')}-can-ky.pdf` };
   }
 
   /**
-   * Khách upload PDF đã ký chồng chữ ký số của mình (Bên A) lên trên bản đã có chữ ký Bên B —
+   * Khách upload PDF đã ký số (Bên A) trên bản mới nhất của hệ thống, trước hoặc sau Bên B —
    * ký ngoài hệ thống bằng phần mềm ký số riêng trên máy có cắm USB token, giống hệt luồng Bên B.
    */
   async uploadPartyASigned(token: string, jwt: string | undefined, fileBuffer: Buffer) {
     const contract = await this.resolveAuthorized(token, jwt);
-    if (contract.partyBSignature?.status !== PartySignatureStatus.VERIFIED || !contract.partyBSignature.signedPdfUrl) {
-      throw new BadRequestException('Hợp đồng chưa được Bên B ký, chưa thể ký');
-    }
-    if (contract.partyASignature?.status === PartySignatureStatus.VERIFIED) {
-      throw new BadRequestException('Hợp đồng đã có chữ ký hợp lệ của Bên A, không thể ghi đè');
-    }
+    this.assertPartyACanSign(contract);
 
-    const partyBBuffer = await this.documentStorageService.downloadPdf(contract.partyBSignature.signedPdfUrl);
-    await this.tamperCheckService.assertIncrementalOnly(partyBBuffer, fileBuffer);
-
-    const signatures = this.padesVerifyService.verify(fileBuffer);
-    if (signatures.length < 2) {
-      throw new BadRequestException(
-        'Không tìm thấy chữ ký số của bạn trong file tải lên — vui lòng ký chồng lên đúng file đã tải từ hệ thống (đã có sẵn chữ ký Bên B)',
-      );
-    }
-    const sig = signatures[signatures.length - 1];
+    const url = latestPdfUrl(contract);
+    if (!url) throw new NotFoundException('Hợp đồng chưa có file PDF');
+    const sig = await findNewSignature({
+      latest: await this.documentStorageService.downloadPdf(url),
+      uploaded: fileBuffer,
+      otherParty: 'B',
+      tamperCheck: this.tamperCheckService,
+      padesVerify: this.padesVerifyService,
+    });
     if (!sig.coversToEndOfFile || !sig.digestValid || !sig.signatureValid) {
       contract.partyASignature = {
         ...(contract.partyASignature as any),
@@ -1601,7 +1630,7 @@ export class ContractsService {
       verifiedAt: now,
       rejectReason: '',
     } as any;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: contract.userId?.toString() ?? 'unknown',
@@ -1616,9 +1645,9 @@ export class ContractsService {
   }
 
   /**
-   * Chữ ký điện tử đơn giản (canvas vẽ tay) — fallback cho khách không có chữ ký số thật.
-   * KHÔNG đụng vào file PDF đã ký Bên B (sẽ phá vỡ chữ ký số thật đó) — chỉ lưu 1 bản ghi
-   * xác nhận riêng (ảnh + tên + IP + thời điểm + hash toàn vẹn).
+   * Chữ ký điện tử đơn giản (vẽ tay / nhập tên) — cho khách không có chữ ký số thật.
+   * Luôn lưu 1 bản ghi xác nhận (ảnh + tên + IP + thời điểm + hash toàn vẹn). Ký trước Bên B thì ảnh
+   * còn được chèn vào PDF; ký sau thì KHÔNG đụng vào file (sẽ phá chữ ký số của Bên B).
    */
   async submitPartyASimpleSignature(
     token: string,
@@ -1628,12 +1657,7 @@ export class ContractsService {
     userAgent: string,
   ) {
     const contract = await this.resolveAuthorized(token, jwt);
-    if (contract.partyBSignature?.status !== PartySignatureStatus.VERIFIED) {
-      throw new BadRequestException('Hợp đồng chưa được Bên B ký, chưa thể ký');
-    }
-    if (contract.partyASignature?.status === PartySignatureStatus.VERIFIED) {
-      throw new BadRequestException('Hợp đồng đã có chữ ký của Bên A, không thể ghi đè');
-    }
+    this.assertPartyACanSign(contract);
 
     const match = /^data:image\/png;base64,([a-zA-Z0-9+/=]+)$/.exec(dto.canvasImageBase64.trim());
     if (!match) {
@@ -1644,12 +1668,32 @@ export class ContractsService {
       throw new BadRequestException('Ảnh chữ ký không hợp lệ hoặc quá lớn');
     }
 
+    const method = dto.method ?? SimpleSignatureMethod.DRAWN;
+    const now = new Date();
+    // Ký trước Bên B → chèn chữ ký vào PDF để Bên B ký số lên; dựng xong mới lưu để ảnh hỏng thì dừng sớm
+    const stampedPdf = isSigned(contract.partyBSignature)
+      ? undefined
+      : await stampPartyASignature({
+          unsignedPdf: await this.documentStorageService.downloadPdf(contract.unsignedPdfUrl!),
+          png: imageBuffer,
+          signerName: dto.confirmedName,
+          signedAt: now,
+          placement: this.signaturePlacementService,
+          padesSign: this.padesSignService,
+        });
+
     const canvasImageUrl = await this.documentStorageService.uploadSignatureImage(
       imageBuffer,
       `${contract._id.toString()}/party-a-simple-signature`,
     );
 
-    const now = new Date();
+    const stored =
+      stampedPdf &&
+      (await this.documentStorageService.uploadPdf(
+        stampedPdf,
+        `${contract._id.toString()}/party-a-stamped-${now.getTime()}`,
+      ));
+
     const integrityHash = crypto
       .createHash('sha256')
       .update(`${canvasImageUrl}|${dto.confirmedName}|${contract._id.toString()}|${now.toISOString()}`)
@@ -1658,8 +1702,11 @@ export class ContractsService {
     contract.partyASignature = {
       status: PartySignatureStatus.VERIFIED,
       mode: SignatureMode.SIMPLE,
+      signedPdfUrl: stored?.url,
+      signedPdfPublicId: stored?.publicId,
       simpleSignature: {
         canvasImageUrl,
+        method,
         confirmedName: dto.confirmedName,
         ipAddress: ip,
         userAgent,
@@ -1671,7 +1718,7 @@ export class ContractsService {
       verifiedAt: now,
       rejectReason: '',
     } as any;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: contract.userId?.toString() ?? 'unknown',
@@ -1679,7 +1726,7 @@ export class ContractsService {
       action: 'CONTRACT_PARTY_A_SIGNED_SIMPLE',
       module: 'contracts',
       targetId: contract._id.toString(),
-      afterData: { confirmedName: dto.confirmedName, ip },
+      afterData: { confirmedName: dto.confirmedName, method, ip, stampedIntoPdf: !!stored },
     });
 
     return {

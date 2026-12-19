@@ -1,5 +1,4 @@
 import { BadRequestException, Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as forge from 'node-forge';
@@ -8,13 +7,15 @@ import {
   PDFDict,
   PDFDocument,
   PDFFont,
+  PDFImage,
   PDFName,
   PDFNumber,
-  PDFObject,
   PDFOperator,
   PDFRef,
   PDFString,
   beginText,
+  concatTransformationMatrix,
+  drawObject,
   endText,
   moveText,
   popGraphicsState,
@@ -27,6 +28,7 @@ import {
   showText,
   stroke,
 } from 'pdf-lib';
+import { IncrementalUpdate } from './incremental-update';
 import { certCommonName, SignerCredentials } from './pkcs12';
 
 // @pdf-lib/fontkit là bundle UMD (module.exports = fontkit) — dự án không bật esModuleInterop nên
@@ -60,11 +62,16 @@ export interface PadesSignOptions {
   fieldNamePrefix?: string;
 }
 
-interface XrefEntry {
-  num: number;
-  gen: number;
-  offset: number;
+export interface StampSignatureOptions {
+  /** Ảnh chữ ký (PNG) */
+  png: Buffer;
+  signerName: string;
+  signedAt: Date;
+  appearance: SignatureAppearance;
 }
+
+/** Chặn ảnh PNG nhỏ byte nhưng kích thước khổng lồ (giải nén tốn hết RAM) */
+const MAX_STAMP_PIXELS = 6_000_000;
 
 /** PDF text string dạng UTF-16BE có BOM — bắt buộc để chứa tiếng Việt có dấu */
 function pdfTextHex(text: string): string {
@@ -95,22 +102,11 @@ function formatVnDateTime(date: Date): string {
   return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second}`;
 }
 
-function serializeObject(obj: PDFObject): Buffer {
-  const bytes = new Uint8Array(obj.sizeInBytes());
-  obj.copyBytesInto(bytes, 0);
-  return Buffer.from(bytes);
-}
-
 /**
  * Ký số PAdES (CMS detached, SubFilter adbe.pkcs7.detached, SHA-256/RSA) trực tiếp trên server.
  *
- * Chữ ký được ghi dưới dạng INCREMENTAL UPDATE: toàn bộ byte của file gốc giữ nguyên, chỉ nối
- * thêm 1 revision (field chữ ký + widget + hình chữ ký + /Sig dict + xref mới). Nhờ vậy:
- *  - các chữ ký số đã có trước đó trong file vẫn hợp lệ (ký chồng nhiều bên),
- *  - TamperCheckService.assertIncrementalOnly khớp byte-for-byte với bản gốc.
- *
- * pdf-lib chỉ được dùng để ĐỌC cấu trúc (catalog, trang, AcroForm) và dựng các object mới — KHÔNG
- * gọi pdfDoc.save() (save sẽ ghi lại toàn bộ file, phá chữ ký cũ và lệch byte so với bản gốc).
+ * Chữ ký được ghi dưới dạng INCREMENTAL UPDATE (xem IncrementalUpdate): toàn bộ byte của file gốc
+ * giữ nguyên nên các chữ ký số đã có trước đó vẫn hợp lệ (ký chồng nhiều bên).
  */
 @Injectable()
 export class PadesSignService {
@@ -142,45 +138,17 @@ export class PadesSignService {
   }
 
   async sign(pdf: Buffer, options: PadesSignOptions): Promise<Buffer> {
-    if (pdf.length < 5 || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
-      throw new BadRequestException('File không phải định dạng PDF hợp lệ');
-    }
     const signingTime = options.signingTime ?? new Date();
     const { certificate } = options.credentials;
     const signerCN = certCommonName(certificate.subject);
     const issuerCN = certCommonName(certificate.issuer);
 
-    let doc: PDFDocument;
-    try {
-      doc = await PDFDocument.load(pdf, { updateMetadata: false });
-    } catch (err) {
-      if ((err as Error)?.name === 'EncryptedPDFError' || /encrypted/i.test((err as Error)?.message ?? '')) {
-        throw new BadRequestException('File PDF đang được mã hoá / đặt mật khẩu — không thể ký số');
-      }
-      throw new BadRequestException('Không đọc được cấu trúc file PDF để ký số');
-    }
-    if (doc.isEncrypted) {
-      throw new BadRequestException('File PDF đang được mã hoá / đặt mật khẩu — không thể ký số');
-    }
-
+    const update = await IncrementalUpdate.open(pdf);
+    const { doc, catalogRef } = update;
     const ctx = doc.context;
-    const prev = this.readPreviousXref(pdf);
-    const firstNewObjectNumber = Math.max(prev.size, ctx.largestObjectNumber + 1);
-    ctx.largestObjectNumber = firstNewObjectNumber - 1;
-
-    const catalogRef = ctx.trailerInfo.Root;
-    if (!(catalogRef instanceof PDFRef)) {
-      throw new BadRequestException('Cấu trúc file PDF không hợp lệ (thiếu catalog)');
-    }
-    const pages = doc.getPages();
-    if (pages.length === 0) throw new BadRequestException('File PDF không có trang nào');
+    const markModified = (ref: PDFRef) => update.markModified(ref);
     const appearance = options.appearance ?? null;
-    const pageIndex = Math.min(Math.max(appearance?.pageIndex ?? pages.length - 1, 0), pages.length - 1);
-    const page = pages[pageIndex];
-
-    /** Object có sẵn (số hiệu < firstNewObjectNumber) bị sửa — cần ghi lại trong revision mới */
-    const modified = new Map<number, PDFRef>();
-    const markModified = (ref: PDFRef) => modified.set(ref.objectNumber, ref);
+    const page = update.page(appearance?.pageIndex ?? doc.getPageCount() - 1);
 
     // /Sig dict ghi tay (cần kiểm soát chính xác vị trí byte của /ByteRange & /Contents)
     const sigRef = ctx.nextRef();
@@ -259,41 +227,7 @@ export class PadesSignService {
     }
     acroForm.set(PDFName.of('SigFlags'), PDFNumber.of(3)); // SignaturesExist + AppendOnly
 
-    // Nhúng font (subset) — pdf-lib chỉ ghi object font khi flush
-    await doc.flush();
-
     // ── Ghi revision mới ────────────────────────────────────────────────────
-    const toWrite = new Map<number, [PDFRef, PDFObject]>();
-    for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
-      if (ref.objectNumber >= firstNewObjectNumber || modified.has(ref.objectNumber)) {
-        toWrite.set(ref.objectNumber, [ref, obj]);
-      }
-    }
-    for (const ref of modified.values()) {
-      if (!toWrite.has(ref.objectNumber)) toWrite.set(ref.objectNumber, [ref, ctx.lookup(ref)!]);
-    }
-
-    const chunks: Buffer[] = [];
-    let offset = pdf.length;
-    const append = (b: Buffer) => {
-      chunks.push(b);
-      offset += b.length;
-    };
-    const lastByte = pdf[pdf.length - 1];
-    if (lastByte !== 0x0a && lastByte !== 0x0d) append(Buffer.from('\n', 'latin1'));
-
-    const entries: XrefEntry[] = [];
-    for (const [ref, obj] of [...toWrite.values()].sort((a, b) => a[0].objectNumber - b[0].objectNumber)) {
-      entries.push({ num: ref.objectNumber, gen: ref.generationNumber, offset });
-      append(
-        Buffer.concat([
-          Buffer.from(`${ref.objectNumber} ${ref.generationNumber} obj\n`, 'latin1'),
-          serializeObject(obj),
-          Buffer.from('\nendobj\n', 'latin1'),
-        ]),
-      );
-    }
-
     const sigParts = [
       `${sigRef.objectNumber} 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached`,
       ` /Name ${pdfTextHex(signerCN)}`,
@@ -305,17 +239,10 @@ export class PadesSignService {
     const sigHead = sigParts.join('');
     const contentsHex = '0'.repeat(SIGNATURE_MAX_BYTES * 2);
     const sigObj = `${sigHead}${BYTE_RANGE_PLACEHOLDER} /Contents <${contentsHex}> >>\nendobj\n`;
-    const sigObjOffset = offset;
+    const { out, rawOffset: sigObjOffset } = await update.write({ ref: sigRef, bytes: Buffer.from(sigObj, 'latin1') });
     const byteRangePos = sigObjOffset + sigHead.length;
     const contentsStart = byteRangePos + BYTE_RANGE_PLACEHOLDER.length + ' /Contents '.length; // vị trí '<'
     const contentsEnd = contentsStart + contentsHex.length + 2; // ngay sau '>'
-    entries.push({ num: sigRef.objectNumber, gen: 0, offset: sigObjOffset });
-    append(Buffer.from(sigObj, 'latin1'));
-
-    const xrefOffset = offset;
-    append(this.buildXrefSection(ctx, prev, entries, xrefOffset, catalogRef));
-
-    const out = Buffer.concat([pdf, ...chunks]);
 
     // ── Điền /ByteRange rồi ký ──────────────────────────────────────────────
     const byteRange = `[0 ${contentsStart} ${contentsEnd} ${out.length - contentsEnd}]`;
@@ -332,9 +259,93 @@ export class PadesSignService {
     out.write(cmsHex, contentsStart + 1, 'latin1');
 
     this.logger.log(
-      `Đã ký số PDF (${pdf.length} → ${out.length} byte, ${prev.isStream ? 'xref stream' : 'xref table'}, ${appearance ? 'hiển thị' : 'ẩn'})`,
+      `Đã ký số PDF (${pdf.length} → ${out.length} byte, ${update.xrefKind}, ${appearance ? 'hiển thị' : 'ẩn'})`,
     );
     return out;
+  }
+
+  /**
+   * Chèn ảnh chữ ký điện tử đơn giản (vẽ tay / nhập tên) vào NỘI DUNG trang, kèm dòng "Ký điện tử:
+   * họ tên · thời điểm". Cũng là incremental update. Chỉ dùng khi file CHƯA có chữ ký số của bên
+   * kia — sửa nội dung trang sau khi đã ký số làm trình đọc PDF báo file bị thay đổi.
+   */
+  async stampSignatureImage(pdf: Buffer, options: StampSignatureOptions): Promise<Buffer> {
+    const { png, appearance } = options;
+    // IHDR luôn là chunk đầu: width ở byte 16, height ở byte 20
+    const pixels = png.length >= 24 ? png.readUInt32BE(16) * png.readUInt32BE(20) : 0;
+    if (pixels === 0 || pixels > MAX_STAMP_PIXELS) throw new BadRequestException('Ảnh chữ ký không hợp lệ hoặc quá lớn');
+
+    const update = await IncrementalUpdate.open(pdf);
+    const { doc } = update;
+    const ctx = doc.context;
+    const page = update.page(appearance.pageIndex);
+
+    let image: PDFImage;
+    try {
+      image = await doc.embedPng(png);
+    } catch {
+      throw new BadRequestException('Ảnh chữ ký không hợp lệ (cần định dạng PNG)');
+    }
+    doc.registerFontkit(fontkit);
+    const font = await doc.embedFont(this.fonts().regular, { subset: true });
+
+    const [x1, y1, x2, y2] = appearance.rect;
+    const width = x2 - x1;
+    const height = y2 - y1;
+    const caption = `Ký điện tử: ${options.signerName} · ${formatVnDateTime(options.signedAt)}`;
+    const captionSize = Math.max(3.5, Math.min(6.5, width / font.widthOfTextAtSize(caption, 1)));
+    const captionHeight = captionSize * 1.4;
+    const fit = image.scaleToFit(width, height - captionHeight);
+
+    const form = ctx.formXObject(
+      [
+        pushGraphicsState(),
+        concatTransformationMatrix(
+          fit.width, 0, 0, fit.height,
+          (width - fit.width) / 2,
+          captionHeight + (height - captionHeight - fit.height) / 2,
+        ),
+        drawObject('Img'),
+        popGraphicsState(),
+        setFillingRgbColor(0.35, 0.35, 0.35),
+        beginText(),
+        setFontAndSize('F1', captionSize),
+        moveText(Math.max(0, (width - font.widthOfTextAtSize(caption, captionSize)) / 2), captionSize * 0.3),
+        showText(font.encodeText(caption)),
+        endText(),
+      ],
+      { BBox: [0, 0, width, height], Resources: { XObject: { Img: image.ref }, Font: { F1: font.ref } } },
+    );
+
+    // Resources có thể kế thừa từ /Pages hoặc dùng chung nhiều trang → sao chép rồi mới thêm
+    const resources = this.copyDict(doc, page.node.Resources());
+    const xObjects = this.copyDict(doc, resources.lookupMaybe(PDFName.of('XObject'), PDFDict));
+    const name = `SignatureStamp${options.signedAt.getTime()}`;
+    xObjects.set(PDFName.of(name), ctx.register(form));
+    resources.set(PDFName.of('XObject'), xObjects);
+    page.node.set(PDFName.of('Resources'), resources);
+
+    // Bọc nội dung cũ trong q…Q để phép biến đổi toạ độ còn dở của trang không làm lệch chữ ký
+    const contents = page.node.get(PDFName.of('Contents'));
+    const resolved = contents && ctx.lookup(contents);
+    const existing = resolved instanceof PDFArray ? resolved.asArray() : contents ? [contents] : [];
+    page.node.set(
+      PDFName.of('Contents'),
+      ctx.obj([
+        ctx.register(ctx.stream('q\n')),
+        ...existing,
+        ctx.register(ctx.stream(`\nQ\nq 1 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)} cm /${name} Do Q\n`)),
+      ]),
+    );
+    update.markModified(page.ref);
+
+    return (await update.write()).out;
+  }
+
+  private copyDict(doc: PDFDocument, source: PDFDict | undefined): PDFDict {
+    const copy = doc.context.obj({}) as PDFDict;
+    for (const [key, value] of source?.entries() ?? []) copy.set(key, value);
+    return copy;
   }
 
   /** CMS SignedData detached (RFC 5652): signed attributes contentType + messageDigest + signingTime */
@@ -385,101 +396,6 @@ export class PadesSignService {
       return;
     }
     issuerAndSerial.value[0] = issuer;
-  }
-
-  /** Đọc startxref cuối file + /Size + loại xref (bảng truyền thống hay xref stream) của revision trước */
-  private readPreviousXref(pdf: Buffer): { offset: number; size: number; isStream: boolean } {
-    const tailStart = Math.max(0, pdf.length - 4096);
-    const tail = pdf.subarray(tailStart).toString('latin1');
-    const idx = tail.lastIndexOf('startxref');
-    const m = idx === -1 ? null : /startxref\s+(\d+)/.exec(tail.slice(idx));
-    if (!m) throw new BadRequestException('Cấu trúc file PDF không hợp lệ (thiếu startxref)');
-    const offset = Number(m[1]);
-    if (!Number.isFinite(offset) || offset >= pdf.length) {
-      throw new BadRequestException('Cấu trúc file PDF không hợp lệ (startxref sai)');
-    }
-
-    const head = pdf.subarray(offset, Math.min(pdf.length, offset + 4096)).toString('latin1');
-    const trimmed = head.replace(/^\s+/, '');
-    let isStream: boolean;
-    let sizeWindow: string;
-    if (trimmed.startsWith('xref')) {
-      isStream = false;
-      const trailerIdx = pdf.indexOf('trailer', offset, 'latin1');
-      sizeWindow = trailerIdx === -1 ? '' : pdf.subarray(trailerIdx, trailerIdx + 2048).toString('latin1');
-    } else if (/^\d+\s+\d+\s+obj/.test(trimmed)) {
-      isStream = true;
-      sizeWindow = trimmed;
-    } else {
-      throw new BadRequestException('Cấu trúc file PDF không hợp lệ (xref không đọc được)');
-    }
-    const sizeMatch = /\/Size\s+(\d+)/.exec(sizeWindow);
-    return { offset, size: sizeMatch ? Number(sizeMatch[1]) : 0, isStream };
-  }
-
-  /**
-   * Xref của revision mới — cùng loại với revision trước: file gốc dùng xref stream (PDF 1.5+,
-   * VD file xuất từ Word/Acrobat) thì revision mới cũng là xref stream, ngược lại là bảng xref.
-   */
-  private buildXrefSection(
-    ctx: PDFDocument['context'],
-    prev: { offset: number; size: number; isStream: boolean },
-    entries: XrefEntry[],
-    xrefOffset: number,
-    catalogRef: PDFRef,
-  ): Buffer {
-    const info = ctx.trailerInfo.Info instanceof PDFRef ? ` /Info ${ctx.trailerInfo.Info.toString()}` : '';
-    const prevId = ctx.trailerInfo.ID instanceof PDFArray ? ctx.trailerInfo.ID : undefined;
-    const firstId = prevId?.get(0)?.toString() ?? `<${crypto.randomBytes(16).toString('hex').toUpperCase()}>`;
-    const newId = `<${crypto.randomBytes(16).toString('hex').toUpperCase()}>`;
-    const id = ` /ID [${firstId} ${newId}]`;
-
-    const all = [...entries];
-    let xrefStreamNum: number | undefined;
-    if (prev.isStream) {
-      xrefStreamNum = Math.max(prev.size, ...all.map((e) => e.num + 1));
-      all.push({ num: xrefStreamNum, gen: 0, offset: xrefOffset });
-    }
-    all.sort((a, b) => a.num - b.num);
-    const size = Math.max(prev.size, ...all.map((e) => e.num + 1));
-
-    // Gom các số hiệu liên tiếp thành subsection
-    const runs: XrefEntry[][] = [];
-    for (const e of all) {
-      const last = runs[runs.length - 1];
-      if (last && last[last.length - 1].num + 1 === e.num) last.push(e);
-      else runs.push([e]);
-    }
-
-    if (!prev.isStream) {
-      let s = 'xref\n';
-      for (const run of runs) {
-        s += `${run[0].num} ${run.length}\n`;
-        for (const e of run) {
-          s += `${String(e.offset).padStart(10, '0')} ${String(e.gen).padStart(5, '0')} n\r\n`;
-        }
-      }
-      s += `trailer\n<< /Size ${size} /Root ${catalogRef.toString()}${info}${id} /Prev ${prev.offset} >>\n`;
-      s += `startxref\n${xrefOffset}\n%%EOF\n`;
-      return Buffer.from(s, 'latin1');
-    }
-
-    // Xref stream: W [1 4 2] — type(1) | offset(4) | generation(2), không nén
-    const rows = Buffer.alloc(all.length * 7);
-    all.forEach((e, i) => {
-      rows.writeUInt8(1, i * 7);
-      rows.writeUInt32BE(e.offset, i * 7 + 1);
-      rows.writeUInt16BE(e.gen, i * 7 + 5);
-    });
-    const index = runs.map((r) => `${r[0].num} ${r.length}`).join(' ');
-    const dict =
-      `${xrefStreamNum} 0 obj\n<< /Type /XRef /Size ${size} /W [1 4 2] /Index [${index}]` +
-      ` /Root ${catalogRef.toString()}${info}${id} /Prev ${prev.offset} /Length ${rows.length} >>\nstream\n`;
-    return Buffer.concat([
-      Buffer.from(dict, 'latin1'),
-      rows,
-      Buffer.from(`\nendstream\nendobj\nstartxref\n${xrefOffset}\n%%EOF\n`, 'latin1'),
-    ]);
   }
 
   /** Khung chữ ký kiểu "con dấu số": viền + các dòng thông tin người ký, tự co cỡ chữ cho vừa khung */

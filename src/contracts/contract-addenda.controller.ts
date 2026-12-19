@@ -108,7 +108,7 @@ export class AdminContractAddendaController {
     sendPdf(res, await this.service.getUnsignedPdf(id, addendumId), 'attachment');
   }
 
-  /** Xuất PDF phụ lục kèm chữ ký số (bản mới nhất: Bên A PKI > Bên B) */
+  /** Xuất PDF phụ lục kèm chữ ký số (bản của bên ký sau cùng) */
   @Get(':addendumId/document/signed')
   @Roles(StaffRole.SUPER_ADMIN, StaffRole.ADMIN, StaffRole.CS, StaffRole.SELLER)
   async downloadSigned(@Param('id') id: string, @Param('addendumId') addendumId: string, @Res() res: Response) {

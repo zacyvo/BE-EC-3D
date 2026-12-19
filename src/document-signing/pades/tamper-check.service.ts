@@ -21,7 +21,7 @@ export class TamperCheckService {
   async assertIncrementalOnly(previousPdf: Buffer, newPdf: Buffer): Promise<void> {
     if (newPdf.length <= previousPdf.length) {
       throw new BadRequestException(
-        'File tải lên không lớn hơn bản gốc — có vẻ không phải bản đã ký (chưa có chữ ký mới được nối thêm)',
+        'File tải lên không lớn hơn bản mới nhất trên hệ thống — có vẻ không phải bản đã ký, hoặc bạn ký trên file cũ. Vui lòng tải lại file từ hệ thống rồi ký lại.',
       );
     }
     if (newPdf.subarray(0, previousPdf.length).equals(previousPdf)) {
@@ -35,7 +35,7 @@ export class TamperCheckService {
 
     if (previousText === null || newText === null || !this.textsMatch(previousText, newText)) {
       throw new BadRequestException(
-        'Nội dung file đã bị thay đổi so với bản gốc hệ thống đã tạo — không thể chấp nhận. Vui lòng ký trực tiếp trên file gốc tải từ hệ thống, không chỉnh sửa nội dung.',
+        'Nội dung file không khớp với bản mới nhất trên hệ thống (file bị chỉnh sửa, hoặc bên kia đã ký sau khi bạn tải file). Vui lòng tải lại file từ hệ thống rồi ký trực tiếp, không chỉnh sửa nội dung.',
       );
     }
 

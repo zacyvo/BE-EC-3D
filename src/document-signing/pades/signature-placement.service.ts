@@ -19,8 +19,8 @@ const normalize = (s: string) => s.normalize('NFC').toUpperCase().replace(/\s+/g
 /**
  * Xác định vị trí hiển thị chữ ký số trên văn bản: tìm dòng tiêu đề khối ký "ĐẠI DIỆN BÊN A/B"
  * (có ở cả 2 template hệ thống và đa số hợp đồng soạn ngoài), đặt khung chữ ký vào khoảng trống
- * giữa dòng hướng dẫn "(Ký, ghi rõ họ tên)" và họ tên in sẵn bên dưới. Không tìm thấy → góc dưới
- * bên phải trang cuối.
+ * giữa dòng hướng dẫn "(Ký, ghi rõ họ tên)" và họ tên in sẵn bên dưới. Không tìm thấy → cuối trang
+ * cuối: Bên A góc trái, Bên B góc phải.
  */
 @Injectable()
 export class SignaturePlacementService {
@@ -51,7 +51,10 @@ export class SignaturePlacementService {
       const [x1, y1, x2] = lastView;
       return {
         pageIndex: doc.numPages - 1,
-        rect: [x2 - 40 - BOX_WIDTH, y1 + 40, Math.max(x1, x2 - 40), y1 + 40 + BOX_HEIGHT],
+        rect:
+          party === 'A'
+            ? [x1 + 40, y1 + 40, x1 + 40 + BOX_WIDTH, y1 + 40 + BOX_HEIGHT]
+            : [x2 - 40 - BOX_WIDTH, y1 + 40, Math.max(x1, x2 - 40), y1 + 40 + BOX_HEIGHT],
         anchored: false,
       };
     } catch (err) {

@@ -21,6 +21,7 @@ import {
   PartySignMethod,
   PartySignatureStatus,
   SignatureMode,
+  SimpleSignatureMethod,
 } from './schemas/contract.schema';
 import { Product, ProductDocument } from '../products/schemas/product.schema';
 import { ContractsService } from './contracts.service';
@@ -46,6 +47,16 @@ import {
   SubmitSimpleSignatureDto,
   UpdateAddendumDto,
 } from './dto/contract.dto';
+import {
+  findNewSignature,
+  isSigned,
+  latestDigitallySignedUrl,
+  latestPdfUrl,
+  partyASignedInPdf,
+  RESIGN_AFTER_PARTY_A_REJECTED,
+  saveSignature,
+  stampPartyASignature,
+} from './signing-order';
 
 type AddendumDoc = ContractAddendum & { _id: Types.ObjectId };
 
@@ -409,29 +420,22 @@ export class ContractAddendaService {
     return this.contractsService.toAdminResponse(contract);
   }
 
+  /** Khách đã ký trước mà Bên B chưa ký → trả bản có chữ ký khách để Bên B ký lên */
   async getUnsignedPdf(contractId: string, addendumId: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.loadContract(contractId);
     const addendum = this.findAddendum(contract, addendumId);
     if (!addendum.unsignedPdfUrl) throw new NotFoundException('Phụ lục chưa có file PDF');
-    const buffer = await this.documentStorageService.downloadPdf(addendum.unsignedPdfUrl);
-    return { buffer, filename: `${this.fileBase(contract, addendum)}-chua-ky.pdf` };
-  }
-
-  /** Bản mới nhất có chữ ký số: Bên A ký PKI chồng lên > Bên B */
-  private latestSignedUrl(addendum: AddendumDoc): string | undefined {
-    const a = addendum.partyASignature;
-    const b = addendum.partyBSignature;
-    return (
-      (a?.status === PartySignatureStatus.VERIFIED && a.mode === SignatureMode.PKI && a.signedPdfUrl) ||
-      (b?.status === PartySignatureStatus.VERIFIED && b.signedPdfUrl) ||
-      undefined
+    const forPartyB = !isSigned(addendum.partyBSignature) && partyASignedInPdf(addendum);
+    const buffer = await this.documentStorageService.downloadPdf(
+      forPartyB ? latestPdfUrl(addendum)! : addendum.unsignedPdfUrl,
     );
+    return { buffer, filename: `${this.fileBase(contract, addendum)}-${forPartyB ? 'khach-da-ky' : 'chua-ky'}.pdf` };
   }
 
   async getSignedPdf(contractId: string, addendumId: string): Promise<{ buffer: Buffer; filename: string }> {
     const contract = await this.loadContract(contractId);
     const addendum = this.findAddendum(contract, addendumId);
-    const url = this.latestSignedUrl(addendum);
+    const url = latestDigitallySignedUrl(addendum);
     if (!url) throw new NotFoundException('Phụ lục chưa có bản PDF đã ký số');
     const buffer = await this.documentStorageService.downloadPdf(url);
     return { buffer, filename: `${this.fileBase(contract, addendum)}-da-ky-so.pdf` };
@@ -455,8 +459,8 @@ export class ContractAddendaService {
     const contract = await this.loadContract(contractId);
     const addendum = this.findAddendum(contract, addendumId);
     this.assertPartyBCanSign(contract, addendum);
-    const unsigned = await this.documentStorageService.downloadPdf(addendum.unsignedPdfUrl!);
-    return this.acceptPartyBSignedPdf(contract, addendum, unsigned, fileBuffer, staffId, PartySignMethod.EXTERNAL_UPLOAD);
+    const latest = await this.documentStorageService.downloadPdf(latestPdfUrl(addendum)!);
+    return this.acceptPartyBSignedPdf(contract, addendum, latest, fileBuffer, staffId, PartySignMethod.EXTERNAL_UPLOAD);
   }
 
   /** Bên B ký số trực tiếp trên hệ thống — cùng quy tắc với ký hợp đồng (ContractsService.signPartyBInSystem) */
@@ -490,44 +494,50 @@ export class ContractAddendaService {
     }
     assertCertificateUsable(credentials.certificate);
 
-    const unsigned = await this.documentStorageService.downloadPdf(addendum.unsignedPdfUrl!);
+    const latest = await this.documentStorageService.downloadPdf(latestPdfUrl(addendum)!);
     let appearance = null;
     if (dto.visible !== false) {
       try {
-        appearance = await this.signaturePlacementService.resolve(unsigned, 'B');
+        // Tìm vị trí trên bản gốc — chữ khách thêm vào khi ký trước không ảnh hưởng khung Bên B
+        const original = partyASignedInPdf(addendum)
+          ? await this.documentStorageService.downloadPdf(addendum.unsignedPdfUrl!)
+          : latest;
+        appearance = await this.signaturePlacementService.resolve(original, 'B');
       } catch (err) {
         this.logger.warn(`Không xác định được vị trí chữ ký ${this.label(addendum)} HĐ ${contract.contractNo}: ${(err as Error).message}`);
       }
     }
-    const signed = await this.padesSignService.sign(unsigned, {
+    const signed = await this.padesSignService.sign(latest, {
       credentials,
       reason: `Ký ${this.label(addendum)} - Hợp đồng số ${contract.contractNo}`,
       location: contract.signPlace || undefined,
       appearance,
       fieldNamePrefix: 'BenB',
     });
-    return this.acceptPartyBSignedPdf(contract, addendum, unsigned, signed, staffId, method);
+    return this.acceptPartyBSignedPdf(contract, addendum, latest, signed, staffId, method);
   }
 
   private async acceptPartyBSignedPdf(
     contract: ContractDocument,
     addendum: AddendumDoc,
-    unsignedBuffer: Buffer,
+    latest: Buffer,
     fileBuffer: Buffer,
     staffId: string,
     method: PartySignMethod,
   ) {
     const signedInSystem = method !== PartySignMethod.EXTERNAL_UPLOAD;
-    await this.tamperCheckService.assertIncrementalOnly(unsignedBuffer, fileBuffer);
-
-    const signatures = this.padesVerifyService.verify(fileBuffer);
-    const sig = signatures[signatures.length - 1];
-    const valid = !!sig && sig.coversToEndOfFile && sig.digestValid && sig.signatureValid;
+    const sig = await findNewSignature({
+      latest,
+      uploaded: fileBuffer,
+      otherParty: 'A',
+      tamperCheck: this.tamperCheckService,
+      padesVerify: this.padesVerifyService,
+    });
+    const valid = sig.coversToEndOfFile && sig.digestValid && sig.signatureValid;
     if (!valid && signedInSystem) {
       this.logger.error(`Chữ ký số do hệ thống tạo không qua được xác thực (${this.label(addendum)} HĐ ${contract.contractNo})`);
       throw new InternalServerErrorException('Ký số thất bại — chữ ký tạo ra không hợp lệ, vui lòng thử lại');
     }
-    if (signatures.length === 0) throw new BadRequestException('Không tìm thấy chữ ký số hợp lệ trong file tải lên');
     if (!valid) {
       addendum.partyBSignature = {
         ...(addendum.partyBSignature as object),
@@ -560,15 +570,16 @@ export class ContractAddendaService {
       rejectReason: '',
       uploadedBy: staffId,
       signMethod: method,
+      includesPartyA: partyASignedInPdf(addendum),
     } as never;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.audit(
       staffId,
       signedInSystem ? 'CONTRACT_ADDENDUM_PARTY_B_SIGNED_IN_SYSTEM' : 'CONTRACT_ADDENDUM_PARTY_B_SIGNED',
       contract,
       addendum,
-      { signerCertCN: sig.signerCertCN, signerCertSerial: sig.signerCertSerial, signMethod: method },
+      { signerCertCN: sig.signerCertCN, signerCertSerial: sig.signerCertSerial, signMethod: method, includesPartyA: addendum.partyBSignature.includesPartyA },
     );
     return this.contractsService.toAdminResponse(contract);
   }
@@ -581,8 +592,14 @@ export class ContractAddendaService {
     }
     addendum.partyASignature.status = PartySignatureStatus.REJECTED;
     addendum.partyASignature.rejectReason = dto.reason;
-    await contract.save();
-    await this.audit(staffId, 'CONTRACT_ADDENDUM_PARTY_A_SIGNATURE_REJECT', contract, addendum, { reason: dto.reason });
+    // Bên B đã ký lên bản có chữ ký khách → file đó không dùng được nữa, Bên B phải ký lại
+    const resetPartyB = isSigned(addendum.partyBSignature) && addendum.partyBSignature.includesPartyA;
+    if (resetPartyB) {
+      addendum.partyBSignature.status = PartySignatureStatus.REJECTED;
+      addendum.partyBSignature.rejectReason = RESIGN_AFTER_PARTY_A_REJECTED;
+    }
+    await saveSignature(contract);
+    await this.audit(staffId, 'CONTRACT_ADDENDUM_PARTY_A_SIGNATURE_REJECT', contract, addendum, { reason: dto.reason, resetPartyB });
     return this.contractsService.toAdminResponse(contract);
   }
 
@@ -596,21 +613,22 @@ export class ContractAddendaService {
     return { contract, addendum };
   }
 
-  /** PDF phụ lục để khách xem — bản mới nhất: đã ký Bên A (PKI) > đã ký Bên B > bản gốc */
+  /** PDF phụ lục để khách xem — bản mới nhất (xem latestPdfUrl) */
   async getPublicView(token: string, jwt: string | undefined, addendumId: string) {
     const { contract, addendum } = await this.resolvePublic(token, jwt, addendumId);
-    const url = this.latestSignedUrl(addendum) || addendum.unsignedPdfUrl;
+    const url = latestPdfUrl(addendum);
     if (!url) throw new NotFoundException('Phụ lục chưa có file PDF');
     const buffer = await this.documentStorageService.downloadPdf(url);
     return { buffer, filename: `${this.fileBase(contract, addendum)}.pdf` };
   }
 
+  /** Khách ký được khi phụ lục đã chốt — không phụ thuộc Bên B đã ký hay chưa */
   private assertPartyACanSign(contract: ContractDocument, addendum: AddendumDoc): void {
     if (contract.status === ContractStatus.CLOSED || addendum.status !== AddendumStatus.FINAL) {
       throw new BadRequestException('Phụ lục đã bị hủy, không thể ký');
     }
-    if (addendum.partyBSignature?.status !== PartySignatureStatus.VERIFIED || !addendum.partyBSignature.signedPdfUrl) {
-      throw new BadRequestException('Phụ lục chưa được Bên B ký, chưa thể ký');
+    if (!latestPdfUrl(addendum)) {
+      throw new BadRequestException('Phụ lục chưa có file PDF để ký — vui lòng liên hệ cửa hàng');
     }
     if (addendum.partyASignature?.status === PartySignatureStatus.VERIFIED) {
       throw new BadRequestException('Phụ lục đã có chữ ký hợp lệ của Bên A, không thể ghi đè');
@@ -619,10 +637,8 @@ export class ContractAddendaService {
 
   async getDocumentToSign(token: string, jwt: string | undefined, addendumId: string) {
     const { contract, addendum } = await this.resolvePublic(token, jwt, addendumId);
-    if (addendum.partyBSignature?.status !== PartySignatureStatus.VERIFIED || !addendum.partyBSignature.signedPdfUrl) {
-      throw new BadRequestException('Phụ lục chưa được Bên B ký, chưa thể ký');
-    }
-    const buffer = await this.documentStorageService.downloadPdf(addendum.partyBSignature.signedPdfUrl);
+    this.assertPartyACanSign(contract, addendum);
+    const buffer = await this.documentStorageService.downloadPdf(latestPdfUrl(addendum)!);
     return { buffer, filename: `${this.fileBase(contract, addendum)}-can-ky.pdf` };
   }
 
@@ -630,16 +646,13 @@ export class ContractAddendaService {
     const { contract, addendum } = await this.resolvePublic(token, jwt, addendumId);
     this.assertPartyACanSign(contract, addendum);
 
-    const partyBBuffer = await this.documentStorageService.downloadPdf(addendum.partyBSignature.signedPdfUrl!);
-    await this.tamperCheckService.assertIncrementalOnly(partyBBuffer, fileBuffer);
-
-    const signatures = this.padesVerifyService.verify(fileBuffer);
-    if (signatures.length < 2) {
-      throw new BadRequestException(
-        'Không tìm thấy chữ ký số của bạn trong file tải lên — vui lòng ký chồng lên đúng file đã tải từ hệ thống (đã có sẵn chữ ký Bên B)',
-      );
-    }
-    const sig = signatures[signatures.length - 1];
+    const sig = await findNewSignature({
+      latest: await this.documentStorageService.downloadPdf(latestPdfUrl(addendum)!),
+      uploaded: fileBuffer,
+      otherParty: 'B',
+      tamperCheck: this.tamperCheckService,
+      padesVerify: this.padesVerifyService,
+    });
     if (!sig.coversToEndOfFile || !sig.digestValid || !sig.signatureValid) {
       addendum.partyASignature = {
         ...(addendum.partyASignature as object),
@@ -672,7 +685,7 @@ export class ContractAddendaService {
       verifiedAt: now,
       rejectReason: '',
     } as never;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: contract.userId?.toString() ?? 'unknown',
@@ -685,7 +698,7 @@ export class ContractAddendaService {
     return this.contractsService.toPublicView(contract);
   }
 
-  /** Chữ ký điện tử đơn giản (canvas) — không đụng file PDF đã ký Bên B */
+  /** Chữ ký điện tử đơn giản (vẽ tay / nhập tên) — cùng quy tắc với ký hợp đồng */
   async submitPartyASimpleSignature(
     token: string,
     jwt: string | undefined,
@@ -704,11 +717,30 @@ export class ContractAddendaService {
       throw new BadRequestException('Ảnh chữ ký không hợp lệ hoặc quá lớn');
     }
 
+    const method = dto.method ?? SimpleSignatureMethod.DRAWN;
+    const now = new Date();
+    // Ký trước Bên B → chèn chữ ký vào PDF để Bên B ký số lên
+    const stampedPdf = isSigned(addendum.partyBSignature)
+      ? undefined
+      : await stampPartyASignature({
+          unsignedPdf: await this.documentStorageService.downloadPdf(addendum.unsignedPdfUrl!),
+          png: imageBuffer,
+          signerName: dto.confirmedName,
+          signedAt: now,
+          placement: this.signaturePlacementService,
+          padesSign: this.padesSignService,
+        });
+
     const canvasImageUrl = await this.documentStorageService.uploadSignatureImage(
       imageBuffer,
       `${this.storagePrefix(contract, addendum)}/party-a-simple-signature`,
     );
-    const now = new Date();
+    const stored =
+      stampedPdf &&
+      (await this.documentStorageService.uploadPdf(
+        stampedPdf,
+        `${this.storagePrefix(contract, addendum)}/party-a-stamped-${now.getTime()}`,
+      ));
     const integrityHash = crypto
       .createHash('sha256')
       .update(`${canvasImageUrl}|${dto.confirmedName}|${contract._id.toString()}|${addendum._id.toString()}|${now.toISOString()}`)
@@ -717,13 +749,15 @@ export class ContractAddendaService {
     addendum.partyASignature = {
       status: PartySignatureStatus.VERIFIED,
       mode: SignatureMode.SIMPLE,
-      simpleSignature: { canvasImageUrl, confirmedName: dto.confirmedName, ipAddress: ip, userAgent, confirmedAt: now, integrityHash },
+      signedPdfUrl: stored?.url,
+      signedPdfPublicId: stored?.publicId,
+      simpleSignature: { canvasImageUrl, method, confirmedName: dto.confirmedName, ipAddress: ip, userAgent, confirmedAt: now, integrityHash },
       chainValidated: false,
       uploadedAt: now,
       verifiedAt: now,
       rejectReason: '',
     } as never;
-    await contract.save();
+    await saveSignature(contract);
 
     await this.auditService.log({
       actorId: contract.userId?.toString() ?? 'unknown',
@@ -731,7 +765,7 @@ export class ContractAddendaService {
       action: 'CONTRACT_ADDENDUM_PARTY_A_SIGNED_SIMPLE',
       module: 'contracts',
       targetId: contract._id.toString(),
-      afterData: { addendumNo: addendum.addendumNo, confirmedName: dto.confirmedName, ip },
+      afterData: { addendumNo: addendum.addendumNo, confirmedName: dto.confirmedName, method, ip, stampedIntoPdf: !!stored },
     });
     return {
       ...this.contractsService.toPublicView(contract),

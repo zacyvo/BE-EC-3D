@@ -275,7 +275,7 @@ export class AdminContractsController {
     return this.service.signPartyBInSystem(id, dto, file?.buffer, staff.sub);
   }
 
-  /** Xuất PDF hợp đồng kèm chữ ký số (bản mới nhất: Bên A PKI > Bên B) */
+  /** Xuất PDF hợp đồng kèm chữ ký số (bản của bên ký sau cùng) */
   @Get(':id/document/signed')
   @Roles(StaffRole.SUPER_ADMIN, StaffRole.ADMIN, StaffRole.CS, StaffRole.SELLER)
   async downloadSigned(@Param('id') id: string, @Res() res: Response) {
@@ -372,7 +372,7 @@ export class PublicContractsController {
     res.send(buffer);
   }
 
-  /** PDF khách cần tải về để ký chồng lên (đã có sẵn chữ ký Bên B) */
+  /** PDF khách cần tải về để ký (có sẵn chữ ký Bên B nếu Bên B ký trước) */
   @Get(':token/document/to-sign')
   async downloadToSign(
     @Param('token') token: string,
@@ -401,7 +401,7 @@ export class PublicContractsController {
     return this.service.uploadPartyASigned(token, accessJwt, file.buffer);
   }
 
-  /** Chữ ký điện tử đơn giản (canvas) — fallback khi khách không có chữ ký số thật */
+  /** Chữ ký điện tử đơn giản (vẽ tay / nhập tên) — khi khách không có chữ ký số thật */
   @Post(':token/document/party-a-simple-signature')
   submitSimpleSignature(
     @Param('token') token: string,

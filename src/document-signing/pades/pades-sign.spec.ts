@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import * as forge from 'node-forge';
-import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { PdfGenerationService } from '../pdf-generation/pdf-generation.service';
 import { ContractPdfInput } from '../pdf-generation/contract-pdf.definition';
 import { PadesSignService } from './pades-sign.service';
@@ -9,6 +9,8 @@ import { SignaturePlacementService } from './signature-placement.service';
 import { TamperCheckService } from './tamper-check.service';
 import { loadPkcs12, SignerCredentials } from './pkcs12';
 import { makeTestP12 as makeP12, useBundledFontsIfMissing } from '../testing/test-pki';
+import { makeTestPng } from '../testing/test-png';
+import { loadPdfjs } from '../pdfjs/pdfjs-loader';
 
 /**
  * Chạy: NODE_OPTIONS=--experimental-vm-modules npx jest pades-sign (pdfjs-dist là ESM-only).
@@ -181,6 +183,91 @@ describe('PadesSignService', () => {
 
     const [sig] = verifier.verify(patched);
     expect(sig).toMatchObject({ digestValid: true, signatureValid: true, coversToEndOfFile: true });
+  });
+
+  describe('stampSignatureImage — chèn chữ ký vẽ tay / nhập tên vào PDF', () => {
+    const signedAt = new Date('2026-12-20T03:04:05Z');
+    const stamp = async (pdf: Buffer, png = makeTestPng()) =>
+      signer.stampSignatureImage(pdf, {
+        png,
+        signerName: 'Nguyễn Thị Hường',
+        signedAt,
+        appearance: await placement.resolve(pdf, 'A'),
+      });
+    /** Chữ của chú thích + vị trí thật trên trang (pdfjs tính cả các phép biến đổi toạ độ) */
+    const caption = async (pdf: Buffer) => {
+      const doc = await (await loadPdfjs()).getDocument({ data: new Uint8Array(pdf) }).promise;
+      for (let i = 1; i <= doc.numPages; i++) {
+        const items = (await (await doc.getPage(i)).getTextContent()).items as { str: string; transform: number[] }[];
+        const hit = items.find((it) => it.str?.startsWith('Ký điện tử:'));
+        if (hit) return { text: hit.str, page: i, x: hit.transform[4], y: hit.transform[5] };
+      }
+      return undefined;
+    };
+
+    it('giữ nguyên byte gốc, đặt đúng cột Bên A, có họ tên + giờ Việt Nam', async () => {
+      const stamped = await stamp(unsigned);
+      expect(stamped.subarray(0, unsigned.length).equals(unsigned)).toBe(true);
+      expect(verifier.verify(stamped)).toHaveLength(0);
+
+      const box = await placement.resolve(unsigned, 'A');
+      const c = (await caption(stamped))!;
+      expect(c.text).toBe('Ký điện tử: Nguyễn Thị Hường · 20/12/2026 10:04:05');
+      expect(c.page).toBe(box.pageIndex + 1);
+      expect(c.x).toBeGreaterThanOrEqual(box.rect[0]);
+      expect(c.x).toBeLessThan(297); // nửa trái trang A4
+      expect(c.y).toBeGreaterThan(box.rect[1]);
+      expect(c.y).toBeLessThan(box.rect[3]);
+    });
+
+    it('Bên B ký số lên bản đã chèn: hợp lệ, khung Bên B không đổi chỗ; ký trên bản gốc cũ thì bị phát hiện', async () => {
+      const stamped = await stamp(unsigned);
+      const boxB = await placement.resolve(unsigned, 'B');
+      expect((await placement.resolve(stamped, 'B')).rect).toEqual(boxB.rect);
+
+      const signed = await signer.sign(stamped, { credentials: partyB, appearance: boxB });
+      expect(signed.subarray(0, stamped.length).equals(stamped)).toBe(true);
+      expect(verifier.verify(signed)).toMatchObject([{ digestValid: true, signatureValid: true, coversToEndOfFile: true }]);
+
+      const onOldFile = await signer.sign(unsigned, { credentials: partyB, appearance: boxB });
+      const padded = Buffer.concat([onOldFile, Buffer.alloc(stamped.length, 0x20)]); // không để lọt nhờ kích thước
+      await expect(tamper.assertIncrementalOnly(stamped, padded)).rejects.toThrow('bên kia đã ký sau khi bạn tải file');
+    });
+
+    it('file import: xref stream, Resources kế thừa, toạ độ trang còn dở → vẫn đúng góc trái dưới', async () => {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([595, 842]);
+      page.drawText('Contract imported', { x: 50, y: 700, font: await doc.embedFont(StandardFonts.Helvetica) });
+      await doc.flush();
+      // Chuyển Resources lên node /Pages (kế thừa) và thêm phép co giãn không khôi phục (thiếu Q)
+      const resources = page.node.Resources()!;
+      (page.node.Parent() as unknown as PDFDict).set(PDFName.of('Resources'), resources);
+      page.node.delete(PDFName.of('Resources'));
+      const contents = page.node.Contents() as PDFArray;
+      const dangling = doc.context.register(doc.context.stream('0.5 0 0 0.5 100 100 cm'));
+      page.node.set(PDFName.of('Contents'), doc.context.obj([...contents.asArray(), dangling]));
+      const pdf = Buffer.from(await doc.save({ useObjectStreams: true }));
+
+      const stamped = await stamp(pdf);
+      expect(stamped.subarray(0, pdf.length).equals(pdf)).toBe(true);
+      const c = (await caption(stamped))!;
+      expect(c.x).toBeGreaterThanOrEqual(40);
+      expect(c.x).toBeLessThan(240);
+      expect(c.y).toBeGreaterThan(40);
+      expect(c.y).toBeLessThan(60);
+      // Nội dung cũ vẫn đọc được (Resources kế thừa không bị mất)
+      const reread = await (await loadPdfjs()).getDocument({ data: new Uint8Array(stamped) }).promise;
+      const text = (await (await reread.getPage(1)).getTextContent()).items.map((i) => ('str' in i ? i.str : '')).join(' ');
+      expect(text).toContain('Contract imported');
+    });
+
+    it('từ chối ảnh hỏng và ảnh có kích thước khổng lồ', async () => {
+      await expect(stamp(unsigned, Buffer.from('iVBORw0KGgo=', 'base64'))).rejects.toBeInstanceOf(BadRequestException);
+      const bomb = makeTestPng(10, 10);
+      bomb.writeUInt32BE(50_000, 16);
+      bomb.writeUInt32BE(50_000, 20);
+      await expect(stamp(unsigned, bomb)).rejects.toThrow('quá lớn');
+    });
   });
 
   it('báo lỗi rõ ràng khi sai mật khẩu chứng thư', () => {

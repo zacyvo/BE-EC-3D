@@ -21,6 +21,7 @@ import { SignaturePlacementService } from '../document-signing/pades/signature-p
 import { SigningCredentialsService } from '../document-signing/pades/signing-credentials.service';
 import { TamperCheckService } from '../document-signing/pades/tamper-check.service';
 import { makeTestP12, useBundledFontsIfMissing } from '../document-signing/testing/test-pki';
+import { makeTestPng } from '../document-signing/testing/test-png';
 
 /**
  * Phụ lục hợp đồng — MongoDB in-memory + sinh PDF / ký / xác thực PAdES THẬT, chỉ mock Cloudinary
@@ -321,7 +322,36 @@ describe('ký số phụ lục', () => {
 
     jest.spyOn(contracts, 'resolvePublicAccess').mockResolvedValue(await reload(c._id));
     await expect(addenda.getPublicView('t', 'jwt', r2.addenda[1]._id.toString())).rejects.toBeInstanceOf(NotFoundException);
-    await expect(addenda.getDocumentToSign('t', 'jwt', r1.addenda[0]._id.toString())).rejects.toThrow(/chưa được Bên B ký/);
+    // Khách ký trước được ngay khi phụ lục đã chốt
+    await expect(addenda.getDocumentToSign('t', 'jwt', r1.addenda[0]._id.toString())).resolves.toBeDefined();
+  });
+
+  it('khách ký phụ lục trước → chèn vào PDF, Bên B ký số lên; từ chối chữ ký khách thì cả hai ký lại', async () => {
+    const { addenda, contracts, files } = build();
+    const c = await seed();
+    const id = c._id.toString();
+    const aid = (await addenda.create(id, addendumDto, staffId)).addenda[0]._id.toString();
+    const unsigned = files.get((await addenda.finalize(id, aid, staffId)).addenda[0].unsignedPdfUrl!)!;
+    jest.spyOn(contracts, 'resolvePublicAccess').mockImplementation(() => reload(c._id));
+
+    await addenda.submitPartyASimpleSignature(
+      't', 'jwt', aid,
+      { canvasImageBase64: `data:image/png;base64,${makeTestPng().toString('base64')}`, confirmedName: 'Nguyễn Văn A' },
+      '1.2.3.4', 'jest',
+    );
+    const stamped = files.get((await reload(c._id)).addenda[0].partyASignature.signedPdfUrl!)!;
+    expect(stamped.subarray(0, unsigned.length).equals(unsigned)).toBe(true);
+    expect((await addenda.getUnsignedPdf(id, aid)).buffer.equals(stamped)).toBe(true);
+
+    const res = await addenda.signPartyBInSystem(id, aid, signDto, p12, staffId);
+    expect(res.addenda[0].partyBSignature).toMatchObject({ status: 'VERIFIED', includesPartyA: true });
+    const exported = (await addenda.getSignedPdf(id, aid)).buffer;
+    expect(exported.subarray(0, stamped.length).equals(stamped)).toBe(true);
+    expect((await addenda.getPublicView('t', 'jwt', aid)).buffer.equals(exported)).toBe(true);
+
+    const rejected = await addenda.rejectPartyASignature(id, aid, { reason: 'Ký nhầm' }, staffId);
+    expect(rejected.addenda[0].partyASignature.status).toBe('REJECTED');
+    expect(rejected.addenda[0].partyBSignature.status).toBe('REJECTED');
   });
 });
 

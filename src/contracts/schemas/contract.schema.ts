@@ -97,7 +97,13 @@ export const PaymentInstallmentSchema = SchemaFactory.createForClass(PaymentInst
 
 export enum SignatureMode {
   PKI = 'PKI', // chữ ký số thật (USB token), ký ngoài hệ thống rồi upload
-  SIMPLE = 'SIMPLE', // chữ ký điện tử đơn giản (canvas) — không phải PKI thật
+  SIMPLE = 'SIMPLE', // chữ ký điện tử đơn giản (vẽ tay / nhập tên) — không phải PKI thật
+}
+
+/** Cách tạo ảnh chữ ký điện tử đơn giản */
+export enum SimpleSignatureMethod {
+  DRAWN = 'DRAWN', // khách vẽ bằng chuột / ngón tay
+  TYPED = 'TYPED', // khách nhập tên, hệ thống chuyển thành chữ viết tay
 }
 
 /** Cách Bên B ký: ký ngoài hệ thống rồi upload, hay ký trực tiếp trên hệ thống bằng file chứng thư */
@@ -135,6 +141,8 @@ export class PartyBSignature {
   @Prop({ trim: true, default: '' }) uploadedBy: string;
   /** Hợp đồng ký trước khi có field này coi như EXTERNAL_UPLOAD */
   @Prop({ enum: Object.values(PartySignMethod) }) signMethod?: PartySignMethod;
+  /** Khách ký trước → signedPdfUrl của Bên B đã chứa sẵn chữ ký của khách (bản mới nhất) */
+  @Prop({ default: false }) includesPartyA: boolean;
 }
 
 export const PartyBSignatureSchema = SchemaFactory.createForClass(PartyBSignature);
@@ -142,6 +150,9 @@ export const PartyBSignatureSchema = SchemaFactory.createForClass(PartyBSignatur
 @Schema({ _id: false })
 export class SimpleSignatureRecord {
   @Prop({ required: true }) canvasImageUrl: string;
+  /** Bản ghi trước khi có field này đều là chữ ký vẽ tay */
+  @Prop({ enum: Object.values(SimpleSignatureMethod), default: SimpleSignatureMethod.DRAWN })
+  method: SimpleSignatureMethod;
   @Prop({ required: true, trim: true }) confirmedName: string;
   @Prop({ required: true }) ipAddress: string;
   @Prop({ required: true }) userAgent: string;
@@ -158,7 +169,7 @@ export class PartyASignature {
   status: PartySignatureStatus;
   @Prop({ enum: Object.values(SignatureMode) }) mode?: SignatureMode;
 
-  // Mode PKI — giống PartyBSignature
+  /** PKI: file khách đã ký số. SIMPLE: file đã chèn ảnh chữ ký — chỉ có khi khách ký trước Bên B */
   @Prop() signedPdfUrl?: string;
   @Prop() signedPdfPublicId?: string;
   @Prop({ trim: true, default: '' }) signerCertCN: string;
