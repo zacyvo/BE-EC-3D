@@ -30,6 +30,12 @@ export enum PaymentInfoType {
   INDIVIDUAL = 'INDIVIDUAL', // Cá nhân — QUACH PHUONG THANH TRUC
 }
 
+/** Loại chủ thể Bên A (khách hàng) — quyết định nhãn giấy tờ in trên hợp đồng: Công ty → Mã số thuế, Cá nhân → CCCD */
+export enum PartyAType {
+  COMPANY    = 'COMPANY',
+  INDIVIDUAL = 'INDIVIDUAL',
+}
+
 @Schema({ _id: false })
 export class ContractItem {
   @Prop({ required: true }) productId: string;
@@ -379,6 +385,13 @@ export class Contract {
   /** Bên A — bên đặt hàng (khách điền) */
   @Prop({ type: ContractPartySchema, default: () => ({}) })
   partyA: ContractParty;
+
+  /**
+   * Bên A là Công ty hay Cá nhân — hợp đồng mới luôn có (mặc định COMPANY, set ở service). Cố ý không
+   * đặt default ở schema: hợp đồng cũ / import không có field này vẫn in nhãn "Mã số thuế / CCCD".
+   */
+  @Prop({ enum: Object.values(PartyAType) })
+  partyAType?: PartyAType;
 
   /** Bên B — bên thiết kế và sản xuất */
   @Prop({ type: ContractPartySchema, default: () => ({}) })

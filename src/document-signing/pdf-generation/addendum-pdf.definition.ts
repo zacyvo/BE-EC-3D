@@ -6,6 +6,7 @@ import {
   dots,
   formatNumber,
   numberToVietnameseWords,
+  partyATaxLabel,
 } from './contract-pdf.definition';
 
 /**
@@ -23,6 +24,8 @@ export interface AddendumPdfInput {
   contractSignDate?: Date;
   partyA: ContractPdfParty;
   partyB: ContractPdfParty;
+  /** 'COMPANY' | 'INDIVIDUAL' — không có (hợp đồng cũ / import) = in cả hai nhãn */
+  partyAType?: string;
   signPlace: string;
   signDate?: Date;
   items: ContractPdfItem[];
@@ -70,7 +73,7 @@ const indent = (text: Content): Content => ({ text, margin: [18, 1, 0, 1], align
 
 const articleTitle = (text: string): Content => ({ text, bold: true, margin: [0, 10, 0, 3] });
 
-function partyBlock(title: string, party: ContractPdfParty): Content[] {
+function partyBlock(title: string, party: ContractPdfParty, taxLabel = 'Mã số thuế / CCCD'): Content[] {
   return [
     { text: title, bold: true, margin: [0, 6, 0, 2] },
     indent(`Tên: ${dots(party?.name)}`),
@@ -79,7 +82,7 @@ function partyBlock(title: string, party: ContractPdfParty): Content[] {
       `Đại diện: ${dots(party?.representative, '……………………')}    Chức vụ: ${dots(party?.position, '……………………')}`,
     ),
     indent(`Điện thoại: ${dots(party?.phone, '……………………')}    Email: ${dots(party?.email, '……………………')}`),
-    indent(`Mã số thuế / CCCD: ${dots(party?.taxCode, '……………………')}`),
+    indent(`${taxLabel}: ${dots(party?.taxCode, '……………………')}`),
   ];
 }
 
@@ -258,7 +261,7 @@ export function buildAddendumDocDefinition(data: AddendumPdfInput): TDocumentDef
     { text: '– Căn cứ nhu cầu thực tế và thỏa thuận của hai bên.', italics: true, margin: [0, 2, 0, 2] },
 
     p(`Hôm nay, ${vnDate(data.signDate ?? null)}, tại ${dots(data.signPlace)}, chúng tôi gồm:`),
-    ...partyBlock('BÊN A (BÊN ĐẶT HÀNG):', data.partyA),
+    ...partyBlock('BÊN A (BÊN ĐẶT HÀNG):', data.partyA, partyATaxLabel(data.partyAType)),
     ...partyBlock('BÊN B (BÊN THIẾT KẾ VÀ SẢN XUẤT):', data.partyB),
 
     p(`Hai bên thống nhất ký ${label} để sửa đổi, bổ sung Hợp đồng với các nội dung sau:`),

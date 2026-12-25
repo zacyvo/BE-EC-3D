@@ -21,6 +21,7 @@ import {
 import {
   ContractStatus,
   ContractTemplate,
+  PartyAType,
   PaymentInfoType,
   SimpleSignatureMethod,
 } from '../schemas/contract.schema';
@@ -117,6 +118,11 @@ export class CreateContractDto {
   @ValidateNested()
   @Type(() => ContractPartyDto)
   partyB?: ContractPartyDto;
+
+  /** Loại Bên A: Công ty (in Mã số thuế) hoặc Cá nhân (in CCCD) */
+  @IsOptional()
+  @IsEnum(PartyAType, { message: 'Loại Bên A không hợp lệ (Cá nhân hoặc Công ty)' })
+  partyAType?: PartyAType;
 }
 
 export class UpdateContractDto {
@@ -136,6 +142,11 @@ export class UpdateContractDto {
   @ValidateNested()
   @Type(() => ContractPartyDto)
   partyB?: ContractPartyDto;
+
+  /** Loại Bên A: Công ty (in Mã số thuế) hoặc Cá nhân (in CCCD) */
+  @IsOptional()
+  @IsEnum(PartyAType, { message: 'Loại Bên A không hợp lệ (Cá nhân hoặc Công ty)' })
+  partyAType?: PartyAType;
 
   @IsOptional() @IsString() @MaxLength(200) signPlace?: string;
   @IsOptional() @IsDateString() signDate?: string;

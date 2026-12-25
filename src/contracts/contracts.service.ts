@@ -21,6 +21,7 @@ import {
   ContractTemplate,
   PartySignMethod,
   PartySignatureStatus,
+  PartyAType,
   PaymentInfoType,
   PaymentInstallment,
   SignatureMode,
@@ -360,6 +361,7 @@ export class ContractsService {
       totalAmount: contract.totalAmount,
       partyA: contract.partyA,
       partyB: contract.partyB,
+      partyAType: contract.partyAType,
       signPlace: contract.signPlace,
       signDate: contract.signDate,
       technicalRequirements: contract.technicalRequirements,
@@ -394,6 +396,7 @@ export class ContractsService {
       totalAmount: c.totalAmount,
       partyA: c.partyA,
       partyB: c.partyB,
+      partyAType: c.partyAType,
       signPlace: c.signPlace,
       signDate: c.signDate,
       technicalRequirements: c.technicalRequirements,
@@ -533,6 +536,7 @@ export class ContractsService {
           totalAmount,
           partyA,
           partyB: { ...DEFAULT_PARTY_B, ...(dto.partyB ?? {}) },
+          partyAType: dto.partyAType ?? PartyAType.COMPANY,
           signPlace: dto.signPlace ?? 'TP. Hồ Chí Minh',
           technicalRequirements: dto.technicalRequirements ?? '',
           deliveryDate: dto.deliveryDate ? new Date(dto.deliveryDate) : undefined,
@@ -857,6 +861,7 @@ export class ContractsService {
     }
     if (dto.partyA) contract.partyA = { ...contract.partyA, ...dto.partyA } as any;
     if (dto.partyB) contract.partyB = { ...contract.partyB, ...dto.partyB } as any;
+    if (dto.partyAType) contract.partyAType = dto.partyAType;
     if (dto.signPlace !== undefined) contract.signPlace = dto.signPlace;
     if (dto.signDate !== undefined) contract.signDate = new Date(dto.signDate);
     if (dto.technicalRequirements !== undefined) contract.technicalRequirements = dto.technicalRequirements;

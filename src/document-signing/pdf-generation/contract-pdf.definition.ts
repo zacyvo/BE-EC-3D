@@ -37,6 +37,8 @@ export interface ContractPdfInput {
   totalAmount: number;
   partyA: ContractPdfParty;
   partyB: ContractPdfParty;
+  /** 'COMPANY' | 'INDIVIDUAL' — không có (hợp đồng cũ / import) = in cả hai nhãn */
+  partyAType?: string;
   signPlace: string;
   signDate?: Date;
   technicalRequirements: string;
@@ -162,7 +164,13 @@ const articleTitle = (text: string): Content => ({
   margin: [0, 10, 0, 3],
 });
 
-function partyBlock(title: string, party: ContractPdfParty, isCompany?: boolean): Content[] {
+/** Nhãn giấy tờ của Bên A — Cá nhân: CCCD, Công ty: Mã số thuế, chưa chọn loại (hợp đồng cũ): cả hai */
+export function partyATaxLabel(partyAType?: string, companyLabel = 'Mã số thuế'): string {
+  if (partyAType === 'INDIVIDUAL') return 'CCCD';
+  return partyAType === 'COMPANY' ? companyLabel : `${companyLabel} / CCCD`;
+}
+
+function partyBlock(title: string, party: ContractPdfParty, taxLabel: string, isCompany?: boolean): Content[] {
   return [
     { text: title, bold: true, margin: [0, 6, 0, 2] },
     indent(`${isCompany ? 'Tên đơn vị' : 'Tên tổ chức / cá nhân'}: ${dots(party?.name)}`),
@@ -173,7 +181,7 @@ function partyBlock(title: string, party: ContractPdfParty, isCompany?: boolean)
     indent(
       `Điện thoại: ${dots(party?.phone, '……………………')}    Email: ${dots(party?.email, '……………………')}`,
     ),
-    indent(`${isCompany ? 'Mã số thuế' : 'Mã số thuế / CCCD'}: ${dots(party?.taxCode, '……………………')}`),
+    indent(`${taxLabel}: ${dots(party?.taxCode, '……………………')}`),
   ];
 }
 
@@ -246,8 +254,8 @@ export function buildContractDocDefinition(data: ContractPdfInput): TDocumentDef
       `Hôm nay, ${vnDate(d)}, tại ${dots(data.signPlace)}, chúng tôi gồm:`,
     ),
 
-    ...partyBlock('BÊN A (BÊN ĐẶT HÀNG):', data.partyA),
-    ...partyBlock('BÊN B (BÊN THIẾT KẾ VÀ SẢN XUẤT):', data.partyB, true),
+    ...partyBlock('BÊN A (BÊN ĐẶT HÀNG):', data.partyA, partyATaxLabel(data.partyAType)),
+    ...partyBlock('BÊN B (BÊN THIẾT KẾ VÀ SẢN XUẤT):', data.partyB, 'Mã số thuế', true),
 
     p('Sau khi bàn bạc, hai bên thống nhất ký kết hợp đồng với các điều khoản sau:'),
 

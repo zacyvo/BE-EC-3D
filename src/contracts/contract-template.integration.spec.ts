@@ -8,6 +8,7 @@ import {
   ContractSchema,
   ContractStatus,
   ContractTemplate,
+  PartyAType,
 } from './schemas/contract.schema';
 import { ContractsService } from './contracts.service';
 import { CreateContractDto } from './dto/contract.dto';
@@ -129,6 +130,36 @@ describe('create — chọn template', () => {
     // Lịch 3 đợt cũ không còn dùng để lập hợp đồng DEFAULT mới
     await expect(service.create(dto({ paymentSchedule: threeInstallments }), staffId)).rejects.toThrow('đúng 2 đợt');
     expect(await ContractModel.countDocuments()).toBe(0);
+  });
+});
+
+describe('loại Bên A', () => {
+  it('mặc định Công ty; tạo / sửa sang Cá nhân được lưu, sửa trường khác không làm mất', async () => {
+    const { service } = build();
+    expect((await service.create(dto(), staffId)).partyAType).toBe(PartyAType.COMPANY);
+
+    const created = await service.create(dto({ partyAType: PartyAType.INDIVIDUAL }), staffId);
+    const id = created._id.toString();
+    expect(created.partyAType).toBe(PartyAType.INDIVIDUAL);
+    expect((await service.update(id, { signPlace: 'Hà Nội' }, staffId)).partyAType).toBe(PartyAType.INDIVIDUAL);
+    await service.update(id, { partyAType: PartyAType.COMPANY }, staffId);
+    expect((await ContractModel.findById(id))!.partyAType).toBe(PartyAType.COMPANY);
+  });
+
+  it('hợp đồng cũ không có loại → vẫn để trống, không tự thành Công ty', async () => {
+    const { service } = build();
+    const id = (await service.create(dto(), staffId))._id.toString();
+    await ContractModel.updateOne({ _id: id }, { $unset: { partyAType: 1 } });
+    expect((await service.update(id, { signPlace: 'Hà Nội' }, staffId)).partyAType).toBeUndefined();
+  });
+
+  it('chốt FINAL truyền loại Bên A sang bộ sinh PDF', async () => {
+    const { service, pdf } = build();
+    const created = await service.create(dto({ partyAType: PartyAType.INDIVIDUAL }), staffId);
+    const id = created._id.toString();
+    await ContractModel.updateOne({ _id: id }, { status: ContractStatus.DRAFT });
+    await service.changeStatus(id, { status: ContractStatus.FINAL }, staffId);
+    expect((pdf.generateContractPdf.mock.calls as unknown[][])[0][0]).toMatchObject({ partyAType: 'INDIVIDUAL' });
   });
 });
 

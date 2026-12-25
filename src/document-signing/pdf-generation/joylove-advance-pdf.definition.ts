@@ -6,6 +6,7 @@ import {
   formatNumber,
   isShippingIncluded,
   numberToVietnameseWords,
+  partyATaxLabel,
 } from './contract-pdf.definition';
 
 /**
@@ -138,7 +139,7 @@ export function buildJoyloveAdvanceDocDefinition(data: ContractPdfInput): TDocum
     labelLine('Tên pháp nhân/hộ kinh doanh/cá nhân ký hợp đồng', dots(A?.name)),
     labelLine('Tên thương mại/nhãn hiệu sử dụng trong đơn hàng', 'JOYLOVE'),
     labelLine('Địa chỉ đăng ký', dots(A?.address)),
-    labelLine('Mã số thuế / Số đăng ký / CCCD', dots(A?.taxCode)),
+    labelLine(partyATaxLabel(data.partyAType, 'Mã số thuế / Số đăng ký'), dots(A?.taxCode)),
     {
       text: [
         { text: 'Đại diện: ', bold: true }, dots(A?.representative, SHORT_DOTS),

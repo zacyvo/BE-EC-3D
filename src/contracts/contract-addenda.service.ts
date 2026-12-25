@@ -223,6 +223,7 @@ export class ContractAddendaService {
       contractSignDate: c.signDate,
       partyA: c.partyA,
       partyB: c.partyB,
+      partyAType: c.partyAType,
       signPlace: c.signPlace || 'TP. Hồ Chí Minh',
       signDate: a.signDate,
       items: (a.items ?? []).map((i: AddendumDoc['items'][number]) => ({
