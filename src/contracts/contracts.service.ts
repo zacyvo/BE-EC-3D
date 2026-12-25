@@ -68,6 +68,7 @@ import {
   UpdateImportedContractDto,
 } from './dto/contract.dto';
 import {
+  clearSignedCopy,
   findNewSignature,
   isSigned,
   latestDigitallySignedUrl,
@@ -268,7 +269,7 @@ export class ContractsService {
   }
 
   /** Multer giải mã tên file multipart theo latin1 — đổi lại UTF-8 để giữ đúng tên tiếng Việt */
-  private decodeFileName(name: string): string {
+  decodeFileName(name: string): string {
     const decoded = Buffer.from(name, 'latin1').toString('utf8');
     const safe = decoded.includes('\uFFFD') ? name : decoded;
     return safe.replace(/[\\/\r\n]/g, '_').slice(0, 255) || 'hop-dong.pdf';
@@ -415,11 +416,22 @@ export class ContractsService {
       unsignedPdfUrl: c.unsignedPdfUrl,
       partyBSignature: c.partyBSignature && {
         status: c.partyBSignature.status,
+        signMethod: c.partyBSignature.signMethod,
         signerCertCN: c.partyBSignature.signerCertCN,
         signingTime: c.partyBSignature.signingTime,
         verifiedAt: c.partyBSignature.verifiedAt,
       },
       partyASignature: this.publicPartyASignature(c.partyASignature),
+      signedCopy: c.signedCopy && {
+        originalFileName: c.signedCopy.originalFileName,
+        uploadedAt: c.signedCopy.uploadedAt,
+      },
+      customerSignedCopy: c.customerSignedCopy && {
+        originalFileName: c.customerSignedCopy.originalFileName,
+        uploadedAt: c.customerSignedCopy.uploadedAt,
+        reviewStatus: c.customerSignedCopy.reviewStatus,
+        rejectReason: c.customerSignedCopy.rejectReason,
+      },
       // Phụ lục: khách chỉ thấy bản đã chốt / đã hủy (bản nháp còn đang soạn)
       addenda: (c.addenda ?? [])
         .filter((a: any) => a.status !== AddendumStatus.DRAFT)
@@ -1362,6 +1374,8 @@ export class ContractsService {
       throw new BadRequestException('Hợp đồng chưa có chữ ký Bên A hợp lệ để từ chối');
     }
 
+    // Bản đã ký tải lên có chữ ký vừa bị từ chối → không còn là bản hiện hành
+    if (contract.signedCopy) clearSignedCopy(contract);
     contract.partyASignature.status = PartySignatureStatus.REJECTED;
     contract.partyASignature.rejectReason = dto.reason;
     // Bên B đã ký lên bản có chữ ký khách → file đó không dùng được nữa, Bên B phải ký lại

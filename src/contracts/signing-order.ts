@@ -1,6 +1,13 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Error as MongooseError } from 'mongoose';
-import { Contract, ContractDocument, PartySignatureStatus, SignatureMode } from './schemas/contract.schema';
+import {
+  Contract,
+  ContractDocument,
+  PartySignatureStatus,
+  PartySignMethod,
+  SignatureMode,
+  SignedCopyReviewStatus,
+} from './schemas/contract.schema';
 import { PadesSignatureInfo } from '../document-signing/pades/pades.types';
 import type { PadesSignService, SignatureAppearance } from '../document-signing/pades/pades-sign.service';
 import type { PadesVerifyService } from '../document-signing/pades/pades-verify.service';
@@ -14,14 +21,20 @@ import type { TamperCheckService } from '../document-signing/pades/tamper-check.
  * Ngoại lệ: khách vẽ tay / nhập tên SAU khi Bên B đã ký số thì chữ ký chỉ lưu thành bản ghi riêng,
  * không chèn vào PDF — sửa nội dung file lúc đó làm chữ ký số của Bên B bị báo "đã thay đổi".
  */
-type Signable = Pick<Contract, 'unsignedPdfUrl' | 'partyASignature' | 'partyBSignature'>;
+type Signable = Pick<Contract, 'unsignedPdfUrl' | 'partyASignature' | 'partyBSignature'> &
+  Partial<Pick<Contract, 'signedCopy'>>;
 
 export function isSigned(signature?: { status?: PartySignatureStatus }): boolean {
   return signature?.status === PartySignatureStatus.VERIFIED;
 }
 
-/** Bản PDF mới nhất: của bên ký sau cùng → bên ký trước → bản gốc chưa ký */
-export function latestPdfUrl({ unsignedPdfUrl, partyASignature: a, partyBSignature: b }: Signable): string | undefined {
+/** Bản PDF hiện hành: bản đủ chữ ký đã tải lên → bản của bên ký sau cùng → bên ký trước → bản gốc chưa ký */
+export function latestPdfUrl(doc: Signable): string | undefined {
+  return doc.signedCopy?.url ?? latestSystemPdfUrl(doc);
+}
+
+/** Bản mới nhất trong chuỗi ký trên hệ thống — không tính bản đã ký tải lên */
+function latestSystemPdfUrl({ unsignedPdfUrl, partyASignature: a, partyBSignature: b }: Signable): string | undefined {
   const byA = isSigned(a) ? a.signedPdfUrl : undefined;
   const byB = isSigned(b) ? b.signedPdfUrl : undefined;
   if (byA && byB) return b.includesPartyA ? byB : byA;
@@ -33,12 +46,51 @@ export function latestDigitallySignedUrl(doc: Signable): string | undefined {
   const { partyASignature: a, partyBSignature: b } = doc;
   const digital =
     (isSigned(b) && !!b.signedPdfUrl) || (isSigned(a) && a.mode === SignatureMode.PKI && !!a.signedPdfUrl);
-  return digital ? latestPdfUrl(doc) : undefined;
+  return digital ? latestSystemPdfUrl(doc) : undefined;
 }
 
 /** File Bên B phải ký lên đã có chữ ký của khách hay chưa */
 export function partyASignedInPdf(doc: Signable): boolean {
   return isSigned(doc.partyASignature) && !!doc.partyASignature.signedPdfUrl;
+}
+
+/**
+ * Ghi nhận hai bên đã ký theo bản hợp đồng tải lên. Bên nào đã ký trên hệ thống thì giữ nguyên bản
+ * ghi chữ ký cũ (chứng thư, ảnh chữ ký…) — chỉ bổ sung cho bên chưa ký.
+ */
+export function markSignedByCopy(contract: ContractDocument, staffId: string, at: Date): void {
+  if (!isSigned(contract.partyASignature) || contract.partyASignature.mode === SignatureMode.PAPER) {
+    contract.partyASignature = {
+      status: PartySignatureStatus.VERIFIED,
+      mode: SignatureMode.PAPER,
+      uploadedAt: at,
+      verifiedAt: at,
+    } as any;
+  }
+  if (!isSigned(contract.partyBSignature) || contract.partyBSignature.signMethod === PartySignMethod.PAPER_COPY) {
+    contract.partyBSignature = {
+      status: PartySignatureStatus.VERIFIED,
+      signMethod: PartySignMethod.PAPER_COPY,
+      uploadedAt: at,
+      verifiedAt: at,
+      uploadedBy: staffId,
+    } as any;
+  }
+}
+
+/** Gỡ bản đã ký tải lên: bên chỉ được ghi nhận nhờ bản này trở về "chưa ký" */
+export function clearSignedCopy(contract: ContractDocument): void {
+  contract.signedCopy = undefined;
+  if (contract.partyASignature?.mode === SignatureMode.PAPER) {
+    contract.partyASignature = { status: PartySignatureStatus.PENDING } as any;
+  }
+  if (contract.partyBSignature?.signMethod === PartySignMethod.PAPER_COPY) {
+    contract.partyBSignature = { status: PartySignatureStatus.PENDING } as any;
+  }
+  // File khách gửi quay lại hàng chờ để admin quyết định lại
+  if (contract.customerSignedCopy?.reviewStatus === SignedCopyReviewStatus.ACCEPTED) {
+    contract.customerSignedCopy.reviewStatus = SignedCopyReviewStatus.PENDING;
+  }
 }
 
 export const RESIGN_AFTER_PARTY_A_REJECTED =

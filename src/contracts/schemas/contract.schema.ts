@@ -104,6 +104,7 @@ export const PaymentInstallmentSchema = SchemaFactory.createForClass(PaymentInst
 export enum SignatureMode {
   PKI = 'PKI', // chữ ký số thật (USB token), ký ngoài hệ thống rồi upload
   SIMPLE = 'SIMPLE', // chữ ký điện tử đơn giản (vẽ tay / nhập tên) — không phải PKI thật
+  PAPER = 'PAPER', // ký ngoài hệ thống, ghi nhận theo bản hợp đồng đã ký tải lên (Contract.signedCopy)
 }
 
 /** Cách tạo ảnh chữ ký điện tử đơn giản */
@@ -117,6 +118,7 @@ export enum PartySignMethod {
   EXTERNAL_UPLOAD = 'EXTERNAL_UPLOAD', // ký bằng phần mềm/USB token ngoài hệ thống rồi tải file lên
   SYSTEM_UPLOADED_CERT = 'SYSTEM_UPLOADED_CERT', // ký trên hệ thống, chứng thư .p12 tải lên lúc ký
   SYSTEM_SERVER_CERT = 'SYSTEM_SERVER_CERT', // ký trên hệ thống, chứng thư cấu hình trên server
+  PAPER_COPY = 'PAPER_COPY', // ký ngoài hệ thống, ghi nhận theo bản hợp đồng đã ký tải lên (Contract.signedCopy)
 }
 
 export enum PartySignatureStatus {
@@ -211,6 +213,44 @@ export class ImportedDocument {
 }
 
 export const ImportedDocumentSchema = SchemaFactory.createForClass(ImportedDocument);
+
+// ── Bản hợp đồng đã ký tải lên (bản giấy scan / ký ngoài hệ thống) ────────────
+
+/** File PDF hợp đồng đã có chữ ký hai bên — hệ thống không xác thực chữ ký, admin chịu trách nhiệm kiểm tra */
+@Schema({ _id: false })
+export class SignedCopy {
+  @Prop({ required: true }) url: string;
+  @Prop({ required: true }) publicId: string;
+  @Prop({ required: true, trim: true }) originalFileName: string;
+  @Prop({ required: true, min: 0 }) fileSize: number;
+  @Prop({ required: true, min: 1 }) pageCount: number;
+  @Prop({ required: true }) sha256: string;
+  @Prop({ required: true }) uploadedAt: Date;
+  @Prop({ required: true, enum: ['staff', 'user'] }) uploadedByType: string;
+  @Prop({ default: '' }) uploadedBy: string;
+  /** Admin xác nhận file có đủ chữ ký hai bên */
+  @Prop() confirmedAt?: Date;
+  @Prop({ default: '' }) confirmedBy: string;
+}
+
+export const SignedCopySchema = SchemaFactory.createForClass(SignedCopy);
+
+export enum SignedCopyReviewStatus {
+  PENDING = 'PENDING', // khách vừa gửi — chờ admin kiểm tra
+  ACCEPTED = 'ACCEPTED', // admin xác nhận → trở thành Contract.signedCopy
+  REJECTED = 'REJECTED', // admin từ chối — khách gửi lại được
+  SUPERSEDED = 'SUPERSEDED', // admin đã tải lên bản khác thay cho file này
+}
+
+/** Bản đã ký khách gửi qua link hợp đồng — chỉ có hiệu lực sau khi admin xác nhận */
+@Schema({ _id: false })
+export class CustomerSignedCopy extends SignedCopy {
+  @Prop({ required: true, enum: Object.values(SignedCopyReviewStatus) })
+  reviewStatus: SignedCopyReviewStatus;
+  @Prop({ trim: true, default: '' }) rejectReason: string;
+}
+
+export const CustomerSignedCopySchema = SchemaFactory.createForClass(CustomerSignedCopy);
 
 // ── Phụ lục hợp đồng — sửa đổi, bổ sung sau khi hợp đồng đã chốt (FINAL) ───────
 
@@ -481,6 +521,14 @@ export class Contract {
 
   @Prop({ type: PartyASignatureSchema, default: () => ({}) })
   partyASignature: PartyASignature;
+
+  /** Bản hợp đồng đã có chữ ký hai bên (admin tải lên, hoặc khách gửi và admin đã xác nhận) */
+  @Prop({ type: SignedCopySchema })
+  signedCopy?: SignedCopy;
+
+  /** Bản đã ký khách gửi gần nhất */
+  @Prop({ type: CustomerSignedCopySchema })
+  customerSignedCopy?: CustomerSignedCopy;
 
   // ── Phụ lục hợp đồng ───────────────────────────────────────────────────────
   @Prop({ type: [ContractAddendumSchema], default: [] })

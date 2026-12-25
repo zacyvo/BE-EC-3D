@@ -3,6 +3,8 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { JwtModule } from '@nestjs/jwt';
 import { ContractsService } from './contracts.service';
 import { ContractAddendaService } from './contract-addenda.service';
+import { ContractSignedCopyService } from './contract-signed-copy.service';
+import { AdminContractSignedCopyController, PublicContractSignedCopyController } from './contract-signed-copy.controller';
 import { AdminContractAddendaController, PublicContractAddendaController } from './contract-addenda.controller';
 import {
   AdminContractsController,
@@ -34,8 +36,10 @@ import { DocumentSigningModule } from '../document-signing/document-signing.modu
     PublicContractsController,
     AdminContractAddendaController,
     PublicContractAddendaController,
+    AdminContractSignedCopyController,
+    PublicContractSignedCopyController,
   ],
-  providers: [ContractsService, ContractAddendaService],
+  providers: [ContractsService, ContractAddendaService, ContractSignedCopyService],
   // EInvoiceModule dùng để xác thực phiên hợp đồng khi khách xem hoá đơn liên kết
   exports: [ContractsService],
 })

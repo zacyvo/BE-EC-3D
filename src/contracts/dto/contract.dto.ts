@@ -301,6 +301,14 @@ export class RejectSignatureDto {
   reason: string;
 }
 
+/** Xác nhận bản đã ký khách gửi — sha256 của đúng file admin đã xem (khách có thể vừa gửi file khác) */
+export class AcceptCustomerSignedCopyDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  sha256: string;
+}
+
 // ── Public (user qua link bảo mật) ───────────────────────────────────────────
 
 export class PublicVerifyDto {

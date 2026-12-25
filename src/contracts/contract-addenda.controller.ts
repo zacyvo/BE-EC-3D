@@ -32,7 +32,7 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles, StaffRole } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
-function sendPdf(res: Response, file: { buffer: Buffer; filename: string }, disposition: 'inline' | 'attachment') {
+export function sendPdf(res: Response, file: { buffer: Buffer; filename: string }, disposition: 'inline' | 'attachment') {
   res.set({
     'Content-Type': 'application/pdf',
     'Content-Disposition': `${disposition}; filename="${encodeURIComponent(file.filename)}"`,
