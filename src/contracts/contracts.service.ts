@@ -1545,7 +1545,7 @@ export class ContractsService {
   }
 
   /**
-   * PDF để khách xem văn bản hợp đồng (HĐ import không dựng được HTML từ template) — trả bản
+   * PDF để khách xem / tải văn bản hợp đồng (HĐ import, và mọi hợp đồng Bên B đã ký số) — trả bản
    * mới nhất (xem latestPdfUrl).
    */
   async getPublicDocumentView(token: string, jwt?: string): Promise<{ buffer: Buffer; filename: string }> {

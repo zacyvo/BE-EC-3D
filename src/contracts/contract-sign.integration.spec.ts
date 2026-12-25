@@ -288,6 +288,14 @@ describe('Bên A ký trên trang khách', () => {
     return { ...ctx, id, signSimple };
   }
 
+  it('Bên B đã ký → khách xem / tải đúng file Bên B đã ký, kể cả sau khi khách vẽ chữ ký', async () => {
+    const { service, id, signSimple } = await setup();
+    const signedByB = (await service.getPartyBSignedPdfBuffer(id)).buffer;
+    expect((await service.getPublicDocumentView('t', 'jwt')).buffer.equals(signedByB)).toBe(true);
+    await signSimple();
+    expect((await service.getPublicDocumentView('t', 'jwt')).buffer.equals(signedByB)).toBe(true);
+  });
+
   it('USB token: tải file → ký chồng trên máy → tải lên → VERIFIED', async () => {
     const { service, id } = await setup();
     const { buffer } = await service.getDocumentToSign('t', 'jwt');
